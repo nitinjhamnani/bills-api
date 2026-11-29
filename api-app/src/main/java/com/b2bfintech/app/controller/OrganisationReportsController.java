@@ -1,5 +1,6 @@
 package com.b2bfintech.app.controller;
 
+import com.b2bfintech.app.service.CashbackReportService;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -15,9 +16,11 @@ import java.util.List;
 public class OrganisationReportsController {
 
     private final ReportQueryService reports;
+    private final CashbackReportService cashbackReports;
 
-    public OrganisationReportsController(ReportQueryService reports) {
+    public OrganisationReportsController(ReportQueryService reports, CashbackReportService cashbackReports) {
         this.reports = reports;
+        this.cashbackReports = cashbackReports;
     }
 
     /** Every corporate: bills raised and bills paid to the biller in the period. */
@@ -60,6 +63,25 @@ public class OrganisationReportsController {
             @RequestParam(required = false) String from, @RequestParam(required = false) String to) {
         ReportDtos.DateRange range = ReportDtos.parseRange(from, to, 30);
         return reports.transactionsByWhat(range.from(), range.to());
+    }
+
+    /** Cashback credits and approved redeems in the window. Optional owner is CORPORATE:id, AGENT:id, or UNLINKED:name. */
+    @GetMapping("/cashback-statement")
+    @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
+    public CashbackReportService.Statement cashbackStatement(
+            @RequestParam(required = false) String from, @RequestParam(required = false) String to,
+            @RequestParam(required = false) String owner) {
+        ReportDtos.DateRange range = ReportDtos.parseRange(from, to, 30);
+        return cashbackReports.forPaytrix(range.from(), range.to(), owner);
+    }
+
+    /** Earned and redeemed in the window, plus the current pending and available balance, per wallet. */
+    @GetMapping("/cashback-summary")
+    @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
+    public List<CashbackReportService.SummaryRow> cashbackSummary(
+            @RequestParam(required = false) String from, @RequestParam(required = false) String to) {
+        ReportDtos.DateRange range = ReportDtos.parseRange(from, to, 30);
+        return cashbackReports.summary(range.from(), range.to());
     }
 
     /** Bills a corporate raised that a vendor paid and Paytrix verified, by the date the vendor paid. */

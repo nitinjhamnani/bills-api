@@ -21,8 +21,10 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -30,8 +32,9 @@ import java.util.stream.Collectors;
 
 /**
  * After a corporate pays, the vendor with the highest approved, active commission for the bill's
- * operator and amount takes the bill. Bills that match nothing stay with Paytrix. An organisation
- * admin can run the same match later for bills still waiting with Paytrix.
+ * operator and amount takes the bill. Bills that match nothing, or that do not fit that vendor's
+ * daily limit, stay with Paytrix. An organisation admin can run the same match later for bills
+ * still waiting with Paytrix.
  */
 @Service
 public class CommissionAssignmentService {
@@ -43,12 +46,14 @@ public class CommissionAssignmentService {
     private final BillPaymentRejectionRepository rejectionRepository;
     private final BillActivityLogService activityLogService;
     private final CategoryOperatorRepository operatorRepository;
+    private final VendorDailyLimitService dailyLimitService;
 
     public CommissionAssignmentService(
             CommissionService commissionService, ClientService clientService,
             BillPaymentRepository billPaymentRepository, BillRepository billRepository,
             BillPaymentRejectionRepository rejectionRepository,
-            BillActivityLogService activityLogService, CategoryOperatorRepository operatorRepository) {
+            BillActivityLogService activityLogService, CategoryOperatorRepository operatorRepository,
+            VendorDailyLimitService dailyLimitService) {
         this.commissionService = commissionService;
         this.clientService = clientService;
         this.billPaymentRepository = billPaymentRepository;
@@ -56,6 +61,7 @@ public class CommissionAssignmentService {
         this.rejectionRepository = rejectionRepository;
         this.activityLogService = activityLogService;
         this.operatorRepository = operatorRepository;
+        this.dailyLimitService = dailyLimitService;
     }
 
     @Transactional
@@ -107,6 +113,15 @@ public class CommissionAssignmentService {
                         false, null, null, null, blocked));
                 continue;
             }
+            Optional<String> overLimit = dailyLimitService.consume(
+                    vendor.getId(), payment.getId(), payment.getBillAmount());
+            if (overLimit.isPresent()) {
+                done.add(new AssignmentPlan(
+                        payment.getId(), biller, bill.getCustomerBillAccountNumber(),
+                        payment.getBillAmount(), payment.getCorpName(),
+                        false, vendor.getId(), vendor.getClientName(), null, overLimit.get()));
+                continue;
+            }
             payment.assignToVendor(vendor.getId(), vendor.getClientName(), Instant.now());
             billPaymentRepository.save(payment);
             BigDecimal rate = currentPercent(payment, bill).orElse(null);
@@ -142,7 +157,11 @@ public class CommissionAssignmentService {
                 continue;
             }
             Commission match = coveringCommission(payment, bill, excludedVendors(payment)).orElseThrow();
-            apply(payment, match, actor);
+            Optional<String> overLimit = apply(payment, match, actor);
+            if (overLimit.isPresent()) {
+                done.add(plan(payment, bill, false, match, overLimit.get()));
+                continue;
+            }
             done.add(fresh);
         }
         return done;
@@ -165,24 +184,38 @@ public class CommissionAssignmentService {
         if (paymentIds == null || paymentIds.isEmpty()) {
             throw new BadRequestException("Choose at least one bill");
         }
+        Map<String, BigDecimal> pending = new HashMap<>();
         List<AssignmentPlan> plans = new ArrayList<>();
         for (UUID id : new LinkedHashSet<>(paymentIds)) {
             BillPayment payment = billPaymentRepository.findById(id)
                     .orElseThrow(() -> new ResourceNotFoundException("Bill payment not found"));
             Bill bill = billRepository.findById(payment.getBillId())
                     .orElseThrow(() -> new ResourceNotFoundException("Bill not found"));
-            plans.add(decideOne(payment, bill));
+            plans.add(decideOne(payment, bill, pending));
         }
         return plans;
     }
 
     private AssignmentPlan decideOne(BillPayment payment, Bill bill) {
+        return decideOne(payment, bill, new HashMap<>());
+    }
+
+    private AssignmentPlan decideOne(BillPayment payment, Bill bill, Map<String, BigDecimal> pending) {
         String blocked = blockReason(payment);
         if (blocked != null) {
             return plan(payment, bill, false, null, blocked);
         }
         return coveringCommission(payment, bill, excludedVendors(payment))
-                .map(match -> plan(payment, bill, true, match, null))
+                .map(match -> {
+                    String overLimit = dailyLimitService.blockReason(
+                            match.getVendorId(), match.getVendorName(), payment.getBillAmount(),
+                            pending.getOrDefault(match.getVendorId(), BigDecimal.ZERO)).orElse(null);
+                    if (overLimit != null) {
+                        return plan(payment, bill, false, match, overLimit);
+                    }
+                    pending.merge(match.getVendorId(), payment.getBillAmount(), BigDecimal::add);
+                    return plan(payment, bill, true, match, null);
+                })
                 .orElseGet(() -> plan(payment, bill, false, null, uncoveredReason(payment, bill)));
     }
 
@@ -224,13 +257,20 @@ public class CommissionAssignmentService {
                         .thenComparing(Commission::getCreatedAt, Comparator.reverseOrder()));
     }
 
-    private void apply(BillPayment payment, Commission match, String actor) {
+    /** Empty when the bill was assigned. A present reason means it stayed with Paytrix. */
+    private Optional<String> apply(BillPayment payment, Commission match, String actor) {
+        Optional<String> overLimit = dailyLimitService.consume(
+                match.getVendorId(), payment.getId(), payment.getBillAmount());
+        if (overLimit.isPresent()) {
+            return overLimit;
+        }
         Client vendor = clientService.getById(match.getVendorId());
         payment.assignToVendor(vendor.getId(), vendor.getClientName(), Instant.now());
         billPaymentRepository.save(payment);
         activityLogService.log(payment.getBillId(), payment.getId(), BillPaymentLog.EventType.ASSIGNED,
                 "Assigned to " + vendor.getClientName() + " at " + percentText(match.getCommission()) + ".", actor);
         MoneyActionLog.record("assign", actor, payment.getId().toString());
+        return Optional.empty();
     }
 
     private AssignmentPlan plan(BillPayment payment, Bill bill, boolean willAssign, Commission match, String reason) {

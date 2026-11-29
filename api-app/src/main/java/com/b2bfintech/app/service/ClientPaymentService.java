@@ -42,6 +42,7 @@ public class ClientPaymentService {
     private final BillActivityLogService activityLogService;
     private final ClientAccountGuard clientAccountGuard;
     private final CommissionAssignmentService commissionAssignmentService;
+    private final CashbackAccrualService cashbackAccrualService;
     private final BbpsCategoryRepository categoryRepository;
 
     public ClientPaymentService(
@@ -49,7 +50,7 @@ public class ClientPaymentService {
             CategoryEnablementService categoryEnablementService, FeeConfigService feeConfigService,
             WalletService walletService, BillActivityLogService activityLogService,
             ClientAccountGuard clientAccountGuard, CommissionAssignmentService commissionAssignmentService,
-            BbpsCategoryRepository categoryRepository) {
+            CashbackAccrualService cashbackAccrualService, BbpsCategoryRepository categoryRepository) {
         this.billPaymentRepository = billPaymentRepository;
         this.billFetchRepository = billFetchRepository;
         this.billRepository = billRepository;
@@ -59,6 +60,7 @@ public class ClientPaymentService {
         this.activityLogService = activityLogService;
         this.clientAccountGuard = clientAccountGuard;
         this.commissionAssignmentService = commissionAssignmentService;
+        this.cashbackAccrualService = cashbackAccrualService;
         this.categoryRepository = categoryRepository;
     }
 
@@ -112,6 +114,7 @@ public class ClientPaymentService {
         activityLogService.log(bill.getId(), payment.getId(), BillPaymentLog.EventType.CLIENT_PAID,
                 "Paid, wallet debited Rs." + payment.getBillAmount(), userId);
         commissionAssignmentService.assignIfMatched(payment, bill, userId);
+        cashbackAccrualService.record(payment, bill);
         MoneyActionLog.record("pay", userId, payment.getId().toString());
         return payment;
     }

@@ -50,12 +50,14 @@ class ProductionReadinessFlowTest {
         BillActivityLogService activityLogService = mock(BillActivityLogService.class);
         ClientAccountGuard clientAccountGuard = mock(ClientAccountGuard.class);
         CommissionAssignmentService commissionAssignmentService = mock(CommissionAssignmentService.class);
+        CashbackAccrualService cashbackAccrualService = mock(CashbackAccrualService.class);
         BbpsCategoryRepository categoryRepository = mock(BbpsCategoryRepository.class);
 
         ClientPaymentService service = new ClientPaymentService(
                 billPaymentRepository, billFetchRepository, billRepository,
                 categoryEnablementService, feeConfigService, walletService,
-                activityLogService, clientAccountGuard, commissionAssignmentService, categoryRepository);
+                activityLogService, clientAccountGuard, commissionAssignmentService,
+                cashbackAccrualService, categoryRepository);
 
         Client corporate = mock(Client.class);
         when(corporate.getClientName()).thenReturn("Meridian Enterprises");

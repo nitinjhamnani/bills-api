@@ -2,6 +2,7 @@ package com.b2bfintech.app.controller;
 
 import com.b2bfintech.app.service.BranchService;
 import com.b2bfintech.app.service.CorporateDeletionService;
+import com.b2bfintech.app.service.VendorDailyLimitService;
 import com.b2bfintech.app.service.TenantUserProvisioningService;
 import com.b2bfintech.common.audit.AuditService;
 import com.b2bfintech.common.exception.BadRequestException;
@@ -57,6 +58,7 @@ public class ClientController {
     private final BranchService branchService;
     private final AuthSessionService authSessionService;
     private final CorporateDeletionService corporateDeletionService;
+    private final VendorDailyLimitService dailyLimitService;
 
     public ClientController(
             ClientService clientService,
@@ -69,7 +71,8 @@ public class ClientController {
             BranchRepository branchRepository,
             BranchService branchService,
             AuthSessionService authSessionService,
-            CorporateDeletionService corporateDeletionService) {
+            CorporateDeletionService corporateDeletionService,
+            VendorDailyLimitService dailyLimitService) {
         this.clientService = clientService;
         this.provisioningService = provisioningService;
         this.tenantUserService = tenantUserService;
@@ -81,6 +84,7 @@ public class ClientController {
         this.branchService = branchService;
         this.authSessionService = authSessionService;
         this.corporateDeletionService = corporateDeletionService;
+        this.dailyLimitService = dailyLimitService;
     }
 
     @PostMapping
@@ -126,15 +130,25 @@ public class ClientController {
         for (BranchRepository.BranchCount row : branchRepository.countGroupedBySourceId()) {
             branchCounts.put(row.getSourceId(), row.getBranchCount());
         }
+        Map<String, BigDecimal> limits = dailyLimitService.limits();
         return clientService.listAll().stream()
-                .map(client -> toDto(client, branchCounts.getOrDefault(client.getId(), 0L)))
+                .map(client -> toDto(client, branchCounts.getOrDefault(client.getId(), 0L), capOnly(client, limits)))
                 .toList();
     }
 
     @GetMapping("/{id}")
     @PreAuthorize("hasAnyRole('ORGANISATION_ADMIN','MAKER','CHECKER','VIEWER')")
     public ClientDto get(@PathVariable String id) {
-        return toDto(clientService.getById(id));
+        Client client = clientService.getById(id);
+        return toDto(client, dailyLimit(client));
+    }
+
+    @PatchMapping("/{id}/daily-limit")
+    @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
+    public ClientDto setDailyLimit(@PathVariable String id, @Valid @RequestBody DailyLimitRequest request) {
+        dailyLimitService.setLimit(id, request.amount());
+        Client client = clientService.getById(id);
+        return toDto(client, dailyLimit(client));
     }
 
     @PatchMapping("/{id}/sales-person")
@@ -364,12 +378,20 @@ public class ClientController {
             String contactPhone) {
     }
 
+    public record DailyLimitRequest(
+            @DecimalMin("0") @Digits(integer = 12, fraction = 2) BigDecimal amount) {
+    }
+
     public record ClientDto(
             String id, String clientName, String clientCode, String contactPhone, String contactEmail, String contactPersonName, String clientType,
             String corporateKind, String status,
             Instant createdAt, String kycStatus, String contractStatus, boolean detailsSubmitted,
-            String salesUserId, String salesPersonName, long branchCount) {
-        static ClientDto from(Client a, ClientOnboarding onboarding, String salesPersonName, long branchCount) {
+            String salesUserId, String salesPersonName, long branchCount,
+            BigDecimal dailyAssignmentLimit, BigDecimal dailyAssignedAmount, BigDecimal dailyRemaining) {
+        static ClientDto from(Client a, ClientOnboarding onboarding, String salesPersonName, long branchCount,
+                              VendorDailyLimitService.Snapshot limit) {
+            VendorDailyLimitService.Snapshot figures = limit == null
+                    ? VendorDailyLimitService.Snapshot.none() : limit;
             return new ClientDto(a.getId(), a.getClientName(), a.getClientCode(), a.getContactPhone(),
                     a.getEmail(),
                     a.getSigningAuthority(),
@@ -379,7 +401,8 @@ public class ClientController {
                     onboarding.getKycStatus().name(), onboarding.getContractStatus().name(),
                     onboarding.isDetailsSubmitted(),
                     a.getSalesUserId(),
-                    salesPersonName, branchCount);
+                    salesPersonName, branchCount,
+                    figures.limit(), figures.usedToday(), figures.remaining());
         }
     }
 
@@ -387,17 +410,42 @@ public class ClientController {
         long branchCount = client.getClientType() == Client.ClientType.CORPORATE
                 ? branchRepository.countBySourceId(client.getId())
                 : 0L;
-        return toDto(client, branchCount);
+        return toDto(client, branchCount, null);
+    }
+
+    private ClientDto toDto(Client client, VendorDailyLimitService.Snapshot limit) {
+        long branchCount = client.getClientType() == Client.ClientType.CORPORATE
+                ? branchRepository.countBySourceId(client.getId())
+                : 0L;
+        return toDto(client, branchCount, limit);
     }
 
     private ClientDto toDto(Client client, long branchCount) {
+        return toDto(client, branchCount, null);
+    }
+
+    private ClientDto toDto(Client client, long branchCount, VendorDailyLimitService.Snapshot limit) {
         String salesPersonName = null;
         if (client.getSalesUserId() != null) {
             salesPersonName = appUserRepository.findById(client.getSalesUserId())
                     .map(AppUser::getName)
                     .orElse(null);
         }
-        return ClientDto.from(client, onboardingService.get(client.getId()), salesPersonName, branchCount);
+        return ClientDto.from(client, onboardingService.get(client.getId()), salesPersonName, branchCount, limit);
+    }
+
+    private VendorDailyLimitService.Snapshot capOnly(Client client, Map<String, BigDecimal> limits) {
+        if (client.getClientType() != Client.ClientType.VENDOR || !limits.containsKey(client.getId())) {
+            return VendorDailyLimitService.Snapshot.none();
+        }
+        return new VendorDailyLimitService.Snapshot(limits.get(client.getId()), null, null);
+    }
+
+    private VendorDailyLimitService.Snapshot dailyLimit(Client client) {
+        if (client.getClientType() != Client.ClientType.VENDOR) {
+            return VendorDailyLimitService.Snapshot.none();
+        }
+        return dailyLimitService.snapshot(client.getId());
     }
 
     private static String parseSalesUserId(String raw) {

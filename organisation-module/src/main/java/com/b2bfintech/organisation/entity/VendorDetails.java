@@ -11,6 +11,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.math.BigDecimal;
 import java.time.Instant;
 
 /** A vendor Paytrix onboards. Vendors settle bills and earn commission. */
@@ -77,6 +78,10 @@ public class VendorDetails {
 
     @Column(name = "onboarded_by_id", length = 6)
     private String onboardedById;
+
+    /** Null means the vendor can receive any amount of bills in a day. */
+    @Column(name = "daily_assignment_limit", precision = 14, scale = 2)
+    private BigDecimal dailyAssignmentLimit;
 
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;

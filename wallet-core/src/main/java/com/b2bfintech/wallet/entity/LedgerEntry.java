@@ -33,6 +33,7 @@ public class LedgerEntry {
     public static final String RECHARGE = "RECHARGE";
     public static final String ADJUSTMENT = "ADJUSTMENT";
     public static final String FEE = "FEE";
+    public static final String CASHBACK = "CASHBACK";
 
     @Id
     @GeneratedValue
@@ -87,6 +88,9 @@ public class LedgerEntry {
         }
         if (FEE.equals(category)) {
             return entryType == EntryType.DEBIT ? "Convenience fee" : "Fee refund";
+        }
+        if (CASHBACK.equals(category)) {
+            return entryType == EntryType.CREDIT ? "Cashback added to the bill wallet" : "Cashback reversal";
         }
         return entryType == EntryType.DEBIT ? label + " bill payment" : label + " refund";
     }

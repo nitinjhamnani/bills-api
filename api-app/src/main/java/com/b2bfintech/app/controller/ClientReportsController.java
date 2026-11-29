@@ -1,5 +1,6 @@
 package com.b2bfintech.app.controller;
 
+import com.b2bfintech.app.service.CashbackReportService;
 import com.b2bfintech.common.security.AuthenticatedUser;
 import com.b2bfintech.common.security.ClientScopeGuard;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -20,9 +21,11 @@ import java.util.UUID;
 public class ClientReportsController {
 
     private final ReportQueryService reports;
+    private final CashbackReportService cashbackReports;
 
-    public ClientReportsController(ReportQueryService reports) {
+    public ClientReportsController(ReportQueryService reports, CashbackReportService cashbackReports) {
         this.reports = reports;
+        this.cashbackReports = cashbackReports;
     }
 
     /** Every bill payment cycle created in the window, any status - the client's bill statement. */
@@ -81,6 +84,16 @@ public class ClientReportsController {
         ClientScopeGuard.assertCorporateAccess(principal, clientId);
         ReportDtos.DateRange range = ReportDtos.parseRange(from, to, 30);
         return reports.spendByService(clientId, range.from(), range.to());
+    }
+
+    /** Cashback earned and approved redeems in the window, with the running balance. */
+    @GetMapping("/cashback-statement")
+    public CashbackReportService.Statement cashbackStatement(
+            @PathVariable String clientId, @RequestParam(required = false) String from, @RequestParam(required = false) String to,
+            @AuthenticationPrincipal AuthenticatedUser principal) {
+        ClientScopeGuard.assertCorporateAccess(principal, clientId);
+        ReportDtos.DateRange range = ReportDtos.parseRange(from, to, 30);
+        return cashbackReports.forCorporate(clientId, range.from(), range.to());
     }
 
     /** This client's top-up requests in the window. */

@@ -1,5 +1,6 @@
 package com.b2bfintech.app.controller;
 
+import com.b2bfintech.app.service.CashbackSummaryService;
 import com.b2bfintech.app.service.BranchService;
 import com.b2bfintech.app.service.CategoryLabels;
 import com.b2bfintech.app.service.ClientPaymentService;
@@ -38,20 +39,30 @@ public class ClientMyPaymentsController {
     private final BillRepository billRepository;
     private final CategoryLabels categoryLabels;
     private final BranchRepository branchRepository;
+    private final CashbackSummaryService cashbackSummaryService;
     private final BranchService branchService;
 
     public ClientMyPaymentsController(
             ClientPaymentService clientPaymentService, BillPaymentRepository billPaymentRepository,
             BillFetchRepository billFetchRepository, BillRepository billRepository,
             CategoryLabels categoryLabels, BranchRepository branchRepository,
-            BranchService branchService) {
+            CashbackSummaryService cashbackSummaryService, BranchService branchService) {
         this.clientPaymentService = clientPaymentService;
         this.billPaymentRepository = billPaymentRepository;
         this.billFetchRepository = billFetchRepository;
         this.billRepository = billRepository;
         this.categoryLabels = categoryLabels;
         this.branchRepository = branchRepository;
+        this.cashbackSummaryService = cashbackSummaryService;
         this.branchService = branchService;
+    }
+
+    @GetMapping("/cashback-summary")
+    @PreAuthorize("hasRole('CORP_ADMIN')")
+    public CashbackSummaryService.Summary cashback(
+            @PathVariable String clientId, @AuthenticationPrincipal AuthenticatedUser principal) {
+        ClientScopeGuard.assertCorporateAccess(principal, clientId);
+        return cashbackSummaryService.forCorporate(clientId);
     }
 
     @GetMapping("/my-dues")
