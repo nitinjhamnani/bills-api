@@ -68,7 +68,10 @@ public class WalletController {
     public List<LedgerEntryDto> ledger(@PathVariable String clientId, @AuthenticationPrincipal AuthenticatedUser principal) {
         ClientScopeGuard.assertCorporateAccess(principal, clientId);
         clientAccountGuard.requireWalletClient(clientId);
-        WalletAccount account = walletService.ensureAccount(clientId, WalletAccount.WalletType.WALLET);
+        WalletAccount account = walletService.findAccount(clientId).orElse(null);
+        if (account == null) {
+            return List.of();
+        }
         List<LedgerEntry> newestFirst = ledgerEntryRepository.findByWalletAccountIdOrderByCreatedAtDesc(account.getId());
         List<LedgerEntryDto> rows = new ArrayList<>(newestFirst.size());
         BigDecimal balanceAfter = account.getBalance();

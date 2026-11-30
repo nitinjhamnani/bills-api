@@ -44,8 +44,8 @@ public class VendorDailyLimitService {
     @Transactional(readOnly = true)
     public Map<String, BigDecimal> limits() {
         Map<String, BigDecimal> limits = new HashMap<>();
-        for (VendorDetails vendor : vendors.findAll()) {
-            limits.put(vendor.getVendorId(), vendor.getDailyAssignmentLimit());
+        for (VendorDetailsRepository.VendorDailyLimitRow row : vendors.findAllDailyLimits()) {
+            limits.put(row.getVendorId(), row.getDailyAssignmentLimit());
         }
         return limits;
     }
@@ -62,19 +62,18 @@ public class VendorDailyLimitService {
     /** {@code amount} null removes the cap. */
     @Transactional
     public void setLimit(String vendorId, BigDecimal amount) {
-        VendorDetails vendor = requireVendor(vendorId);
-        if (amount == null) {
-            vendor.setDailyAssignmentLimit(null);
-        } else {
+        requireVendor(vendorId);
+        BigDecimal scaled = null;
+        if (amount != null) {
             if (amount.signum() < 0) {
                 throw new BadRequestException("Daily limit cannot be negative");
             }
             if (amount.stripTrailingZeros().scale() > 2) {
                 throw new BadRequestException("Daily limit can have at most 2 decimal places");
             }
-            vendor.setDailyAssignmentLimit(amount.setScale(2, RoundingMode.UNNECESSARY));
+            scaled = amount.setScale(2, RoundingMode.UNNECESSARY);
         }
-        vendors.save(vendor);
+        vendors.updateDailyAssignmentLimit(vendorId, scaled);
     }
 
     /**

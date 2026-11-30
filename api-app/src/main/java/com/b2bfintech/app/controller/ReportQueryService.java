@@ -1,5 +1,6 @@
 package com.b2bfintech.app.controller;
 import com.b2bfintech.billing.entity.Bill;
+import com.b2bfintech.billing.entity.BillFetch;
 import com.b2bfintech.billing.entity.BillPayment;
 import com.b2bfintech.billing.entity.BillPaymentLog;
 import com.b2bfintech.billing.entity.VendorPayment;
@@ -23,6 +24,7 @@ import com.b2bfintech.wallet.repository.PlatformTransactionRepository;
 import com.b2bfintech.wallet.repository.WalletAccountRepository;
 import com.b2bfintech.wallet.repository.WalletTransactionRequestRepository;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -31,6 +33,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
@@ -38,6 +41,7 @@ import java.util.stream.Collectors;
 
 /** Read-only report queries shared by the client reports and the monthly-statement job. */
 @Service
+@Transactional(readOnly = true)
 public class ReportQueryService {
 
     private final BillPaymentRepository billPaymentRepository;
@@ -116,11 +120,21 @@ public class ReportQueryService {
 
     public List<BillDtos.BillPaymentDto> outstandingBills(String clientId) {
         Function<String, String> names = categoryLabels.lookup();
-        return cap(billFetchRepository.findDues(clientId)).stream()
-                .map(fetch -> billRepository.findById(fetch.getBillId())
-                        .map(bill -> BillDtos.BillPaymentDto.fromDue(fetch, bill, names, null))
-                        .orElse(null))
-                .filter(java.util.Objects::nonNull)
+        List<BillFetch> dues = cap(billFetchRepository.findDues(clientId));
+        if (dues.isEmpty()) {
+            return List.of();
+        }
+        Set<String> billIds = dues.stream().map(BillFetch::getBillId).filter(Objects::nonNull).collect(Collectors.toSet());
+        Map<String, Bill> bills = billIds.isEmpty()
+                ? Map.of()
+                : billRepository.findAllById(billIds).stream()
+                        .collect(Collectors.toMap(Bill::getId, Function.identity(), (left, right) -> left));
+        return dues.stream()
+                .map(fetch -> {
+                    Bill bill = bills.get(fetch.getBillId());
+                    return bill == null ? null : BillDtos.BillPaymentDto.fromDue(fetch, bill, names, null);
+                })
+                .filter(Objects::nonNull)
                 .toList();
     }
 
@@ -191,8 +205,7 @@ public class ReportQueryService {
     /** Every corporate, with bills raised and bills paid to the biller in the window. */
     public List<ReportDtos.CorporateBusinessRowDto> corporateBusiness(Instant from, Instant to) {
         Map<String, BusinessAcc> rows = new LinkedHashMap<>();
-        for (Client client : clientRepository.findAll()) {
-            if (client.getClientType() != Client.ClientType.CORPORATE) continue;
+        for (Client client : clientRepository.findAllCorporates()) {
             rows.put(client.getId(), new BusinessAcc(client.getClientName()));
         }
         for (BillPayment payment : billPaymentRepository.findRaisedBetween(from, to)) {
@@ -218,8 +231,7 @@ public class ReportQueryService {
     /** Every vendor, with bills assigned and bills that vendor paid in the window. */
     public List<ReportDtos.VendorBusinessRowDto> vendorBusiness(Instant from, Instant to) {
         Map<String, BusinessAcc> rows = new LinkedHashMap<>();
-        for (Client client : clientRepository.findAll()) {
-            if (client.getClientType() != Client.ClientType.VENDOR) continue;
+        for (Client client : clientRepository.findAllVendors()) {
             rows.put(client.getId(), new BusinessAcc(client.getClientName()));
         }
         for (BillPayment payment : billPaymentRepository.findAssignedToVendorsBetween(
@@ -255,8 +267,7 @@ public class ReportQueryService {
             tally.paidAmount = tally.paidAmount.add(money(payment));
         }
         Map<String, List<Client>> corpsBySales = new LinkedHashMap<>();
-        for (Client client : clientRepository.findAll()) {
-            if (client.getClientType() != Client.ClientType.CORPORATE) continue;
+        for (Client client : clientRepository.findSalesAssignedCorporates()) {
             String salesUserId = client.getSalesUserId();
             if (salesUserId == null || salesUserId.isBlank()) continue;
             corpsBySales.computeIfAbsent(salesUserId, id -> new ArrayList<>()).add(client);
@@ -314,10 +325,10 @@ public class ReportQueryService {
     }
 
     public List<ReportDtos.FundingRowDto> clientTopUps(String clientId, Instant from, Instant to) {
-        Map<String, Client> clients = clientsById();
+        Client client = clientRepository.findById(clientId).orElse(null);
         return cap(walletTopupRequestRepository.findByCorpIdAndCreatedDateBetweenOrderByCreatedDateDesc(clientId, from, to))
                 .stream()
-                .map(r -> toFundingRow(r, clients.get(r.getCorpId())))
+                .map(r -> toFundingRow(r, client))
                 .toList();
     }
 
@@ -345,8 +356,7 @@ public class ReportQueryService {
      */
     public List<ReportDtos.VendorCommissionRowDto> vendorCommission(Instant from, Instant to) {
         Map<String, CommissionAcc> rows = new LinkedHashMap<>();
-        for (Client client : clientRepository.findAll()) {
-            if (client.getClientType() != Client.ClientType.VENDOR) continue;
+        for (Client client : clientRepository.findAllVendors()) {
             rows.put(client.getId(), new CommissionAcc(client.getClientName()));
         }
         List<VendorPayment> payments = vendorPaymentRepository.findByPaymentStatus(VendorPayment.PaymentStatus.PAID);
@@ -476,10 +486,6 @@ public class ReportQueryService {
         return groups.values().stream()
                 .map(acc -> new ReportDtos.TransactionCategoryRowDto(acc.what, acc.moneyIn, acc.moneyOut))
                 .toList();
-    }
-
-    private Map<String, Client> clientsById() {
-        return clientRepository.findAll().stream().collect(Collectors.toMap(Client::getId, c -> c));
     }
 
     private static ReportDtos.FundingRowDto toFundingRow(WalletTransactionRequest r, Client c) {

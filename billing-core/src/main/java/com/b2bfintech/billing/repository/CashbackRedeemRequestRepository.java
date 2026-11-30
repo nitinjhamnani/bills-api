@@ -1,15 +1,25 @@
 package com.b2bfintech.billing.repository;
 
 import com.b2bfintech.billing.entity.CashbackRedeemRequest;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 public interface CashbackRedeemRequestRepository extends JpaRepository<CashbackRedeemRequest, UUID> {
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT r FROM CashbackRedeemRequest r WHERE r.id = :id")
+    Optional<CashbackRedeemRequest> lockById(@Param("id") UUID id);
+
+    long countByStatus(CashbackRedeemRequest.Status status);
 
     List<CashbackRedeemRequest> findAllByOrderByRequestedAtDesc();
 
@@ -39,4 +49,8 @@ public interface CashbackRedeemRequestRepository extends JpaRepository<CashbackR
     BigDecimal sumForAgent(
             @Param("agentUserId") String agentUserId,
             @Param("status") CashbackRedeemRequest.Status status);
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("delete from CashbackRedeemRequest r where r.corporateId = :corpId")
+    int deleteByCorporateId(@Param("corpId") String corpId);
 }

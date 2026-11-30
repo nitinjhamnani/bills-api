@@ -12,6 +12,7 @@ import jakarta.persistence.Table;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.DynamicUpdate;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -20,6 +21,7 @@ import java.util.UUID;
 /** A vendor's commission for one operator and amount range. Only approved, active rows assign bills. */
 @Entity
 @Table(name = "commissions")
+@DynamicUpdate
 @Getter
 @Setter
 @NoArgsConstructor

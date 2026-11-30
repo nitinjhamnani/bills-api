@@ -143,7 +143,7 @@ class PortalIsolationWebSecurityTest {
         String corp1Token = issueActiveToken("USC001", Portal.CORPORATE, "CORP_ADMIN", "CORP_ADMIN", "CORP0001");
 
         when(categoryLabels.lookup()).thenReturn(k -> k);
-        when(branchRepository.findAll()).thenReturn(List.of());
+        when(branchRepository.findBySourceIdOrderByNameAsc("CORP0001")).thenReturn(List.of());
         when(billRepository.findByClientIdOrderByCreatedAtDesc("CORP0001")).thenReturn(List.of());
 
         mockMvc.perform(get("/api/v1/clients/CORP0001/managed-bills")

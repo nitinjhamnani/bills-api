@@ -12,6 +12,7 @@ import com.b2bfintech.wallet.service.WalletService;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
@@ -22,6 +23,9 @@ import java.util.UUID;
  */
 @Service
 public class DisputeService {
+
+    private static final List<BillDispute.Status> OPEN_STATUSES = List.of(
+            BillDispute.Status.RAISED, BillDispute.Status.UNDER_REVIEW);
 
     private final BillDisputeRepository disputeRepository;
     private final BillPaymentRepository billPaymentRepository;
@@ -60,14 +64,15 @@ public class DisputeService {
     public BillDispute resolve(UUID disputeId, boolean valid, String notes, String resolvedBy, String resolvedByUserId) {
         BillDispute dispute = disputeRepository.findById(disputeId)
                 .orElseThrow(() -> new ResourceNotFoundException("Dispute not found"));
-        if (dispute.getStatus() == BillDispute.Status.RESOLVED_VALID
-                || dispute.getStatus() == BillDispute.Status.RESOLVED_INVALID) {
+        BillDispute.Status nextStatus = valid ? BillDispute.Status.RESOLVED_VALID : BillDispute.Status.RESOLVED_INVALID;
+        Instant now = Instant.now();
+        if (disputeRepository.resolveOpenDispute(disputeId, nextStatus, notes, resolvedBy, now) == 0) {
             throw new BadRequestException("This dispute has already been resolved");
         }
         dispute.setResolutionNotes(notes);
         dispute.setResolvedBy(resolvedBy);
-        dispute.setStatus(valid ? BillDispute.Status.RESOLVED_VALID : BillDispute.Status.RESOLVED_INVALID);
-        dispute = disputeRepository.save(dispute);
+        dispute.setStatus(nextStatus);
+        dispute.setUpdatedAt(now);
 
         if (valid) {
             BillPayment payment = billPaymentRepository.findById(dispute.getBillPaymentId())
@@ -80,11 +85,18 @@ public class DisputeService {
         return dispute;
     }
 
+    @Transactional(readOnly = true)
     public List<BillDispute> listForBillPayment(UUID billPaymentId) {
         return disputeRepository.findByBillPaymentId(billPaymentId);
     }
 
+    @Transactional(readOnly = true)
     public List<BillDispute> listAll() {
         return disputeRepository.findAllByOrderByCreatedAtDesc();
+    }
+
+    @Transactional(readOnly = true)
+    public long countOpen() {
+        return disputeRepository.countByStatusIn(OPEN_STATUSES);
     }
 }

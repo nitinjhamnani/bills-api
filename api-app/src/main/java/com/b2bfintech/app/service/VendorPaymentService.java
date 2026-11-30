@@ -10,9 +10,12 @@ import com.b2bfintech.billing.repository.BillRepository;
 import com.b2bfintech.common.document.DocumentStorageService;
 import com.b2bfintech.common.exception.BadRequestException;
 import com.b2bfintech.common.exception.ResourceNotFoundException;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.time.Instant;
@@ -23,6 +26,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /** The vendor records that they paid the biller. Paytrix still marks the payment paid after checking it. */
@@ -40,12 +45,14 @@ public class VendorPaymentService {
     private final ClientAccountGuard clientAccountGuard;
     private final CommissionAssignmentService commissionAssignmentService;
     private final DocumentStorageService storageService;
+    private final TransactionTemplate txTemplate;
 
+    @Autowired
     public VendorPaymentService(
             BillPaymentRepository billPaymentRepository, BillPaymentRejectionRepository rejectionRepository,
             BillRepository billRepository, BillActivityLogService activityLogService,
             ClientAccountGuard clientAccountGuard, CommissionAssignmentService commissionAssignmentService,
-            DocumentStorageService storageService) {
+            DocumentStorageService storageService, PlatformTransactionManager transactionManager) {
         this.billPaymentRepository = billPaymentRepository;
         this.rejectionRepository = rejectionRepository;
         this.billRepository = billRepository;
@@ -53,8 +60,19 @@ public class VendorPaymentService {
         this.clientAccountGuard = clientAccountGuard;
         this.commissionAssignmentService = commissionAssignmentService;
         this.storageService = storageService;
+        this.txTemplate = transactionManager == null ? null : new TransactionTemplate(transactionManager);
     }
 
+    public VendorPaymentService(
+            BillPaymentRepository billPaymentRepository, BillPaymentRejectionRepository rejectionRepository,
+            BillRepository billRepository, BillActivityLogService activityLogService,
+            ClientAccountGuard clientAccountGuard, CommissionAssignmentService commissionAssignmentService,
+            DocumentStorageService storageService) {
+        this(billPaymentRepository, rejectionRepository, billRepository, activityLogService,
+                clientAccountGuard, commissionAssignmentService, storageService, null);
+    }
+
+    @Transactional(readOnly = true)
     public List<BillPayment> assigned(String vendorClientId) {
         return billPaymentRepository.findByAssignedVendorClientIdAndOrgStatusInOrderByAssignedAtDesc(
                 vendorClientId,
@@ -62,6 +80,7 @@ public class VendorPaymentService {
     }
 
     /** Bills the spreadsheet may change: still with this vendor, and chosen on the screen. */
+    @Transactional(readOnly = true)
     public List<BillPayment> sheetBills(String vendorClientId, List<UUID> ids) {
         if (ids == null || ids.isEmpty()) {
             throw new BadRequestException("Choose at least one bill");
@@ -89,18 +108,19 @@ public class VendorPaymentService {
     @Transactional
     public BillPayment markInProgress(String vendorClientId, UUID paymentId, String actor) {
         BillPayment payment = heldBy(vendorClientId, paymentId);
-        if (stage(payment) != BillPayment.VendorStage.ASSIGNED || payment.getOrgStatus() != BillPayment.OrgStatus.PENDING) {
+        if (billPaymentRepository.markVendorInProgress(paymentId, vendorClientId) == 0) {
             throw new BadRequestException("This bill is not waiting to be marked in progress");
         }
         payment.setBillAssignedToStatus(BillPayment.AssignedStatus.IN_PROGRESS);
-        payment = billPaymentRepository.save(payment);
         activityLogService.log(payment.getBillId(), payment.getId(), BillPaymentLog.EventType.VENDOR_IN_PROGRESS,
                 "Vendor marked this bill in progress.", actor);
         return payment;
     }
 
-    /** The vendor paid the biller outside Paytrix. Proof of payment is optional. */
-    @Transactional
+    /**
+     * The vendor paid the biller outside Paytrix. Proof of payment is uploaded outside the DB
+     * transaction, and the state transition is persisted atomically inside {@link TransactionTemplate}.
+     */
     public BillPayment markPaid(String vendorClientId, UUID paymentId, String transactionReference,
                                 String bbpsReference, MultipartFile proof, String actor) {
         clientAccountGuard.requireActiveVendor(vendorClientId);
@@ -110,23 +130,42 @@ public class VendorPaymentService {
         if (hasProof) {
             validateProof(proof);
         }
-        BillPayment payment = heldBy(vendorClientId, paymentId);
-        if (stage(payment) != BillPayment.VendorStage.IN_PROGRESS) {
-            throw new BadRequestException(stage(payment) == BillPayment.VendorStage.ASSIGNED
+        BillPayment precheck = heldBy(vendorClientId, paymentId);
+        if (stage(precheck) != BillPayment.VendorStage.IN_PROGRESS) {
+            throw new BadRequestException(stage(precheck) == BillPayment.VendorStage.ASSIGNED
                     ? "Mark this bill in progress before you mark it paid"
                     : "This bill has already moved on");
         }
-        if (hasProof) {
-            payment.setPaymentProof(storageService.store(proof, vendorClientId));
+        String proofKey = hasProof ? storageService.store(proof, vendorClientId) : null;
+        return inTx(() -> {
+            BillPayment payment = heldBy(vendorClientId, paymentId);
+            if (stage(payment) != BillPayment.VendorStage.IN_PROGRESS) {
+                throw new BadRequestException(stage(payment) == BillPayment.VendorStage.ASSIGNED
+                        ? "Mark this bill in progress before you mark it paid"
+                        : "This bill has already moved on");
+            }
+            Instant now = Instant.now();
+            if (billPaymentRepository.markVendorPaid(paymentId, vendorClientId, now, transaction, bbps, proofKey) == 0) {
+                throw new BadRequestException("This bill has already moved on");
+            }
+            if (proofKey != null) {
+                payment.setPaymentProof(proofKey);
+            }
+            payment.setTransactionReferenceNumber(transaction);
+            payment.setBbpsExternalReference(bbps);
+            payment.setBillPaidOn(now);
+            activityLogService.log(payment.getBillId(), payment.getId(), BillPaymentLog.EventType.VENDOR_MARKED_PAID,
+                    "Vendor marked paid, transaction " + transaction + ", BBPS " + bbps, actor);
+            MoneyActionLog.record("mark_paid", actor, payment.getId().toString());
+            return payment;
+        });
+    }
+
+    private <T> T inTx(Supplier<T> action) {
+        if (txTemplate == null) {
+            return action.get();
         }
-        payment.setTransactionReferenceNumber(transaction);
-        payment.setBbpsExternalReference(bbps);
-        payment.setBillPaidOn(Instant.now());
-        payment = billPaymentRepository.save(payment);
-        activityLogService.log(payment.getBillId(), payment.getId(), BillPaymentLog.EventType.VENDOR_MARKED_PAID,
-                "Vendor marked paid, transaction " + transaction + ", BBPS " + bbps, actor);
-        MoneyActionLog.record("mark_paid", actor, payment.getId().toString());
-        return payment;
+        return txTemplate.execute(status -> action.get());
     }
 
     private static void validateProof(MultipartFile proof) {
@@ -143,6 +182,7 @@ public class VendorPaymentService {
      * Classifies one spreadsheet row without writing it. {@code action} is IN_PROGRESS, PAID, or null
      * when the row should be left as it is. {@code error} is set when the row cannot be applied.
      */
+    @Transactional(readOnly = true)
     public SheetDecision decide(String vendorClientId, String paymentIdRaw, String statusRaw,
                                 String bbpsTransactionId, String externalTransactionId, Set<UUID> selectedIds) {
         if (paymentIdRaw == null || paymentIdRaw.isBlank()) {
@@ -215,10 +255,15 @@ public class VendorPaymentService {
         if (paymentIds == null || paymentIds.isEmpty()) {
             throw new BadRequestException("Choose at least one bill");
         }
+        LinkedHashSet<UUID> uniqueIds = new LinkedHashSet<>(paymentIds);
+        Map<UUID, BillPayment> byId = billPaymentRepository.findAllById(uniqueIds).stream()
+                .collect(Collectors.toMap(BillPayment::getId, Function.identity(), (left, right) -> left));
         List<BillPayment> payments = new ArrayList<>();
-        for (UUID paymentId : new LinkedHashSet<>(paymentIds)) {
-            BillPayment payment = billPaymentRepository.findById(paymentId)
-                    .orElseThrow(() -> new ResourceNotFoundException("Bill payment not found"));
+        for (UUID paymentId : uniqueIds) {
+            BillPayment payment = byId.get(paymentId);
+            if (payment == null) {
+                throw new ResourceNotFoundException("Bill payment not found");
+            }
             if (payment.getAssignedVendorClientId() == null || !payment.getAssignedVendorClientId().equals(vendorClientId)) {
                 throw new AccessDeniedException("One of these bills is not assigned to your account");
             }
@@ -227,14 +272,26 @@ public class VendorPaymentService {
             }
             payments.add(payment);
         }
+        Set<String> billIds = payments.stream()
+                .map(BillPayment::getBillId)
+                .filter(id -> id != null && !id.isBlank())
+                .collect(Collectors.toSet());
+        Map<String, Bill> billsById = billIds.isEmpty()
+                ? Map.of()
+                : billRepository.findAllById(billIds).stream()
+                        .collect(Collectors.toMap(Bill::getId, Function.identity(), (left, right) -> left));
         List<BillPayment> sent = new ArrayList<>();
         for (BillPayment payment : payments) {
-            sent.add(sendBack(vendorClientId, payment, trimmed, actor));
+            Bill bill = billsById.get(payment.getBillId());
+            if (bill == null) {
+                throw new ResourceNotFoundException("Bill not found");
+            }
+            sent.add(sendBack(vendorClientId, payment, bill, trimmed, actor));
         }
         return sent;
     }
 
-    private BillPayment sendBack(String vendorClientId, BillPayment payment, String trimmed, String actor) {
+    private BillPayment sendBack(String vendorClientId, BillPayment payment, Bill bill, String trimmed, String actor) {
         BillPaymentRejection rejection = new BillPaymentRejection();
         rejection.setBillPaymentId(payment.getId());
         rejection.setVendorClientId(vendorClientId);
@@ -242,13 +299,15 @@ public class VendorPaymentService {
         rejection.setRejectedBy(actor);
         rejectionRepository.save(rejection);
 
-        payment.assignToPaytrix(Instant.now());
-        payment = billPaymentRepository.save(payment);
+        Instant now = Instant.now();
+        if (billPaymentRepository.assignPayment(
+                payment.getId(), BillPayment.AssignedTo.ORG, BillPayment.PAYTRIX_ID, BillPayment.PAYTRIX_NAME, now) == 0) {
+            throw new BadRequestException("Send back only bills that are still waiting for you");
+        }
+        payment.assignToPaytrix(now);
         activityLogService.log(payment.getBillId(), payment.getId(), BillPaymentLog.EventType.VENDOR_REJECTED,
                 "Sent back to Paytrix. " + trimmed, actor);
 
-        Bill bill = billRepository.findById(payment.getBillId())
-                .orElseThrow(() -> new ResourceNotFoundException("Bill not found"));
         Set<String> excluded = rejectionRepository.findByBillPaymentId(payment.getId()).stream()
                 .map(BillPaymentRejection::getVendorClientId)
                 .collect(Collectors.toSet());

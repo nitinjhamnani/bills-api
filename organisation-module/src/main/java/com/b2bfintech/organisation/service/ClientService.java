@@ -11,8 +11,12 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 @Service
 public class ClientService {
@@ -29,12 +33,25 @@ public class ClientService {
     @Transactional
     public Client create(String clientName, String contactPhone, String email, Client.ClientType clientType,
                           Client.CorporateKind corporateKind) {
-        return create(clientName, contactPhone, email, clientType, corporateKind, null);
+        return create(clientName, contactPhone, email, clientType, corporateKind, null, null, null);
     }
 
     @Transactional
     public Client create(String clientName, String contactPhone, String email, Client.ClientType clientType,
                           Client.CorporateKind corporateKind, String contactPersonName) {
+        return create(clientName, contactPhone, email, clientType, corporateKind, contactPersonName, null, null);
+    }
+
+    @Transactional
+    public Client create(
+            String clientName,
+            String contactPhone,
+            String email,
+            Client.ClientType clientType,
+            Client.CorporateKind corporateKind,
+            String contactPersonName,
+            String onboardedBy,
+            String onboardedById) {
         if (clientType == Client.ClientType.CORPORATE && corporateKind == null) {
             throw new BadRequestException("Choose individual or company");
         }
@@ -51,17 +68,32 @@ public class ClientService {
         client.setOnboardingStatus(blankToNull(contactPersonName) != null ? "PENDING" : "NOT_STARTED");
         client.setAgreementStatus("NOT_STARTED");
         client.setAgreementSigned(false);
+        client.setOnboardedBy(blankToNull(onboardedBy));
+        client.setOnboardedById(blankToNull(onboardedById));
         return clientRepository.save(client);
     }
 
+    @Transactional(readOnly = true)
     public List<Client> listAll() {
         return clientRepository.findAll();
     }
 
+    @Transactional(readOnly = true)
+    public List<Client> listCorporates() {
+        return clientRepository.findAllCorporates();
+    }
+
+    @Transactional(readOnly = true)
+    public List<Client> listVendors() {
+        return clientRepository.findAllVendors();
+    }
+
+    @Transactional(readOnly = true)
     public Client getById(String id) {
         return find(id).orElseThrow(() -> new ResourceNotFoundException("Client not found"));
     }
 
+    @Transactional(readOnly = true)
     public Optional<Client> find(String id) {
         return clientRepository.findById(id);
     }
@@ -71,10 +103,12 @@ public class ClientService {
         return clientRepository.save(client);
     }
 
+    @Transactional
     public Client setStatus(String id, Client.ClientStatus status) {
         Client client = getById(id);
+        clientRepository.updateAccountStatus(id, client.getClientType(), status);
         client.setStatus(status);
-        return clientRepository.save(client);
+        return client;
     }
 
     @Transactional
@@ -140,19 +174,22 @@ public class ClientService {
         return clientRepository.save(client);
     }
 
+    @Transactional(readOnly = true)
     public boolean hasSalesAssignments(String salesUserId) {
         return clientRepository.existsBySalesUserId(salesUserId);
     }
 
+    @Transactional(readOnly = true)
     public List<Client> listForSalesPerson(String salesUserId) {
         return clientRepository.findBySalesUserIdOrderByClientNameAsc(salesUserId);
     }
 
+    @Transactional(readOnly = true)
     public List<Client> findByIds(Collection<String> ids) {
         if (ids == null || ids.isEmpty()) {
             return List.of();
         }
-        return ids.stream().map(clientRepository::findById).flatMap(Optional::stream).toList();
+        return clientRepository.findAllById(ids);
     }
 
     /**
@@ -166,7 +203,7 @@ public class ClientService {
         if (!user.hasUserType(AppUser.UserType.ORG_SALES) || !user.isActive() || !user.isPaytrix()) {
             throw new BadRequestException("Choose an active sales person");
         }
-        java.util.LinkedHashSet<String> wanted = new java.util.LinkedHashSet<>();
+        LinkedHashSet<String> wanted = new LinkedHashSet<>();
         if (clientIds != null) {
             for (String clientId : clientIds) {
                 if (clientId != null && !clientId.isBlank()) {
@@ -174,23 +211,20 @@ public class ClientService {
                 }
             }
         }
-        for (String clientId : wanted) {
-            Client client = getById(clientId);
-            if (client.getClientType() != Client.ClientType.CORPORATE) {
-                throw new BadRequestException("A sales person is only assigned to a corporate");
+        if (!wanted.isEmpty()) {
+            Map<String, Client> loaded = clientRepository.findAllById(wanted).stream()
+                    .collect(Collectors.toMap(Client::getId, Function.identity(), (a, b) -> a));
+            for (String clientId : wanted) {
+                Client client = loaded.get(clientId);
+                if (client == null) {
+                    throw new ResourceNotFoundException("Client not found");
+                }
+                if (client.getClientType() != Client.ClientType.CORPORATE) {
+                    throw new BadRequestException("A sales person is only assigned to a corporate");
+                }
             }
         }
-        for (Client current : listForSalesPerson(salesUserId)) {
-            if (current.getClientType() == Client.ClientType.CORPORATE && !wanted.contains(current.getId())) {
-                current.setSalesUserId(null);
-                clientRepository.save(current);
-            }
-        }
-        for (String clientId : wanted) {
-            Client client = getById(clientId);
-            client.setSalesUserId(salesUserId);
-            clientRepository.save(client);
-        }
+        clientRepository.replaceSalesAssignments(salesUserId, wanted);
     }
 
     /** A corporate has at most one sales person. Vendors are never linked. Passing null clears the link. */
@@ -201,16 +235,18 @@ public class ClientService {
             throw new BadRequestException("A sales person is only assigned to a corporate");
         }
         if (salesUserId == null) {
+            clientRepository.updateSalesAssignment(clientId, null);
             client.setSalesUserId(null);
-            return clientRepository.save(client);
+            return client;
         }
         AppUser user = appUserRepository.findById(salesUserId)
                 .orElseThrow(() -> new BadRequestException("Choose an active sales person"));
         if (!user.hasUserType(AppUser.UserType.ORG_SALES) || !user.isActive() || !user.isPaytrix()) {
             throw new BadRequestException("Choose an active sales person");
         }
+        clientRepository.updateSalesAssignment(clientId, salesUserId);
         client.setSalesUserId(salesUserId);
-        return clientRepository.save(client);
+        return client;
     }
 
     /** Corporates use {@code CO}. Vendors use {@code VD}. Both ids are 8 characters. */

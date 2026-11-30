@@ -89,6 +89,11 @@ public class ClientPaymentService {
                         .orElse(bill.getCategoryName());
         categoryEnablementService.assertEnabled(clientId, categoryCode);
 
+        if (billFetchRepository.claimForPayment(billFetchId) == 0) {
+            throw new BadRequestException("This bill has already been paid");
+        }
+        fetch.setBillPaymentStatus(BillFetch.PaymentStatus.PAID);
+
         Instant now = Instant.now();
         BillPayment payment = new BillPayment();
         payment.setBillFetch(fetch);
@@ -107,9 +112,6 @@ public class ClientPaymentService {
 
         String category = LedgerEntry.categoryOf(bill.getCategoryName());
         walletService.debit(clientId, payment.getBillAmount(), category, userId);
-
-        fetch.setBillPaymentStatus(BillFetch.PaymentStatus.PAID);
-        billFetchRepository.save(fetch);
 
         activityLogService.log(bill.getId(), payment.getId(), BillPaymentLog.EventType.CLIENT_PAID,
                 "Paid, wallet debited Rs." + payment.getBillAmount(), userId);

@@ -3,6 +3,7 @@ package com.b2bfintech.common.audit;
 import com.b2bfintech.common.security.AuthenticatedUser;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * Writes to the current tenant's {@code audit_log} (implementation plan &sect;8.3). Called from
@@ -19,6 +20,7 @@ public class AuditService {
         this.repository = repository;
     }
 
+    @Transactional
     public void record(String action, String entityType, String entityId, String details) {
         AuditLog entry = new AuditLog();
         var auth = SecurityContextHolder.getContext().getAuthentication();

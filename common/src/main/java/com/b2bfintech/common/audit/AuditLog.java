@@ -15,10 +15,7 @@ import java.util.UUID;
 
 /**
  * One row per audited action - every money-moving action and RBAC/config change, per
- * implementation plan &sect;8.3. Tenant-schema table (every tenant has its own audit trail);
- * platform-level actions like organisation onboarding are recorded separately in
- * {@code platform.audit_log} via plain JDBC (see platform-module), since that table lives
- * outside any tenant schema.
+ * implementation plan &sect;8.3. Persisted exclusively via Spring Data JPA.
  */
 @Entity
 @Table(name = "audit_log")

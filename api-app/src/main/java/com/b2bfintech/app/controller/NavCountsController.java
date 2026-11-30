@@ -9,10 +9,12 @@ import com.b2bfintech.billing.entity.Bill;
 import com.b2bfintech.billing.entity.BillDispute;
 import com.b2bfintech.billing.entity.BillFetch;
 import com.b2bfintech.billing.entity.BillPayment;
+import com.b2bfintech.billing.entity.CashbackRedeemRequest;
 import com.b2bfintech.billing.entity.VendorPayment;
 import com.b2bfintech.billing.repository.BillFetchRepository;
 import com.b2bfintech.billing.repository.BillPaymentRepository;
 import com.b2bfintech.billing.repository.BillRepository;
+import com.b2bfintech.billing.repository.CashbackRedeemRequestRepository;
 import com.b2bfintech.billing.repository.VendorPaymentRepository;
 import com.b2bfintech.common.exception.BadRequestException;
 import com.b2bfintech.common.security.AuthenticatedUser;
@@ -47,6 +49,7 @@ public class NavCountsController {
     private final BillRepository billRepository;
     private final BillFetchRepository billFetchRepository;
     private final VendorPaymentRepository vendorPaymentRepository;
+    private final CashbackRedeemRequestRepository redeemRepository;
     private final WalletTopupService walletTopupService;
     private final DisputeService disputeService;
     private final VendorSettlementService vendorSettlementService;
@@ -59,6 +62,7 @@ public class NavCountsController {
             BillRepository billRepository,
             BillFetchRepository billFetchRepository,
             VendorPaymentRepository vendorPaymentRepository,
+            CashbackRedeemRequestRepository redeemRepository,
             WalletTopupService walletTopupService,
             DisputeService disputeService,
             VendorSettlementService vendorSettlementService,
@@ -69,6 +73,7 @@ public class NavCountsController {
         this.billRepository = billRepository;
         this.billFetchRepository = billFetchRepository;
         this.vendorPaymentRepository = vendorPaymentRepository;
+        this.redeemRepository = redeemRepository;
         this.walletTopupService = walletTopupService;
         this.disputeService = disputeService;
         this.vendorSettlementService = vendorSettlementService;
@@ -81,40 +86,15 @@ public class NavCountsController {
     @PreAuthorize("hasAnyRole('ORGANISATION_ADMIN','MAKER','CHECKER','VIEWER')")
     @Transactional(readOnly = true)
     public PaytrixNavCounts paytrixCounts() {
-        long billPayments = billPaymentRepository.findAllTableRowsNewestFirst().stream()
-                .filter(row -> !row.verified())
-                .count();
+        long billPayments = billPaymentRepository.countByVerifiedFalse();
+        long walletTopups = walletTopupService.countPending();
+        long billDues = billRepository.countDueBills();
+        long disputes = disputeService.countOpen();
+        long vendorPayments = vendorPaymentRepository.countPendingPayables()
+                + vendorPaymentRepository.countOpenCommissions();
+        long cashbackRequests = redeemRepository.countByStatus(CashbackRedeemRequest.Status.PENDING);
 
-        long walletTopups = walletTopupService.listPending().size();
-
-        long billDues = billRepository.findAllByOrderByBillIdDesc().stream()
-                .filter(NavCountsController::isDueBill)
-                .count();
-
-        long disputes = disputeService.listAll().stream()
-                .filter(d -> d.getStatus() == BillDispute.Status.RAISED
-                        || d.getStatus() == BillDispute.Status.UNDER_REVIEW)
-                .count();
-
-        long pendingPayables = vendorSettlementService.awaitingReimbursement().size();
-        List<VendorPayment> openCommissions = vendorPaymentRepository.findByPaymentStatus(VendorPayment.PaymentStatus.PAID)
-                .stream()
-                .filter(vp -> !vp.isCommissionReceived() && vp.getCommissionPercent() != null)
-                .toList();
-        long pendingReceivables = 0L;
-        if (!openCommissions.isEmpty()) {
-            Set<UUID> existingPaymentIds = billPaymentRepository.findAllById(
-                            openCommissions.stream().map(VendorPayment::getBillPaymentId).toList())
-                    .stream()
-                    .map(BillPayment::getId)
-                    .collect(Collectors.toSet());
-            pendingReceivables = openCommissions.stream()
-                    .filter(vp -> existingPaymentIds.contains(vp.getBillPaymentId()))
-                    .count();
-        }
-        long vendorPayments = pendingPayables + pendingReceivables;
-
-        return new PaytrixNavCounts(billPayments, walletTopups, billDues, disputes, vendorPayments);
+        return new PaytrixNavCounts(billPayments, walletTopups, billDues, disputes, vendorPayments, cashbackRequests);
     }
 
     @GetMapping("/api/v1/clients/{clientId}/nav-counts")
@@ -125,33 +105,19 @@ public class NavCountsController {
             @AuthenticationPrincipal AuthenticatedUser principal) {
         ClientScopeGuard.assertCorporateAccess(principal, clientId);
 
-        List<BillPayment> payments = billPaymentRepository.findByClientIdOrderByCreatedAtDesc(clientId);
-        List<BillFetch> dues = billFetchRepository.findDues(clientId);
-
-        Set<String> billIds = new HashSet<>();
-        payments.forEach(p -> billIds.add(p.getBillId()));
-        dues.forEach(d -> billIds.add(d.getBillId()));
-
-        Map<String, Bill> bills = billIds.isEmpty()
-                ? Map.of()
-                : billRepository.findAllById(billIds).stream()
-                        .collect(Collectors.toMap(Bill::getId, Function.identity(), (left, right) -> left));
-
-        long billPayments = payments.stream()
-                .filter(p -> bills.containsKey(p.getBillId()))
-                .filter(p -> visibleTo(principal, bills.get(p.getBillId())))
-                .filter(p -> p.getOrgStatus() != BillPayment.OrgStatus.PAID)
-                .count();
-
-        long billDues = dues.stream()
-                .filter(f -> bills.containsKey(f.getBillId()))
-                .filter(f -> visibleTo(principal, bills.get(f.getBillId())))
-                .count();
+        long billPayments;
+        long billDues;
+        if ("BRANCH_USER".equals(principal.role())) {
+            List<String> branchIds = branchService.branchIdsFor(principal);
+            billPayments = billPaymentRepository.countUnsettledForCorporateBranches(clientId, branchIds);
+            billDues = billFetchRepository.countDuesByBranches(clientId, branchIds);
+        } else {
+            billPayments = billPaymentRepository.countUnsettledForCorporate(clientId);
+            billDues = billFetchRepository.countDues(clientId);
+        }
 
         long walletTopups = "CORP_ADMIN".equals(principal.role())
-                ? walletTopupService.listForClient(clientId).stream()
-                        .filter(r -> r.getStatus() == WalletTransactionRequest.Status.PENDING)
-                        .count()
+                ? walletTopupService.countPendingForClient(clientId)
                 : 0L;
 
         return new CorporateNavCounts(billPayments, billDues, walletTopups);
@@ -170,14 +136,8 @@ public class NavCountsController {
             throw new BadRequestException("Only a vendor can do this");
         }
 
-        long billPayments = vendorPaymentService.assigned(vendor.getId()).stream()
-                .filter(NavCountsController::stillWithVendor)
-                .count();
-
-        long vendorTransactions = vendorSettlementService.transactions(vendor.getId()).stream()
-                .filter(t -> "PENDING".equals(t.paymentStatus())
-                        || (t.commissionPercent() != null && "PENDING".equals(t.commissionStatus())))
-                .count();
+        long billPayments = billPaymentRepository.countWaitingWithVendor(vendor.getId());
+        long vendorTransactions = vendorPaymentRepository.countActionableForVendor(vendor.getId());
 
         return new VendorNavCounts(billPayments, vendorTransactions);
     }
@@ -210,7 +170,8 @@ public class NavCountsController {
             long walletTopups,
             long billDues,
             long disputes,
-            long vendorPayments) {
+            long vendorPayments,
+            long cashbackRequests) {
     }
 
     public record CorporateNavCounts(

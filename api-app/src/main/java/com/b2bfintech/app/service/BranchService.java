@@ -20,12 +20,15 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 @Service
 public class BranchService {
@@ -56,11 +59,13 @@ public class BranchService {
         this.authSessionService = authSessionService;
     }
 
+    @Transactional(readOnly = true)
     public List<Branch> list(String clientId) {
         requireCorporate(clientId);
         return branchRepository.findBySourceIdOrderByNameAsc(clientId);
     }
 
+    @Transactional(readOnly = true)
     public Branch get(String clientId, String branchId) {
         Branch branch = branchRepository.findById(branchId)
                 .orElseThrow(() -> new ResourceNotFoundException("Branch not found"));
@@ -70,13 +75,36 @@ public class BranchService {
         return branch;
     }
 
+    @Transactional(readOnly = true)
     public List<BranchOverview> overview(String clientId) {
+        List<Branch> branches = list(clientId);
+        if (branches.isEmpty()) {
+            return List.of();
+        }
         Map<String, Long> billCounts = new HashMap<>();
         for (BillRepository.BranchBillCount row : billRepository.countGroupedByBranch(clientId)) {
             billCounts.put(row.getBranchId(), row.getBillCount());
         }
-        return list(clientId).stream().map(branch -> {
-            List<AppUser> people = users(branch.getId());
+        List<String> branchIds = branches.stream().map(Branch::getId).toList();
+        List<BranchMembership> memberships = membershipRepository.findByBranchIdIn(branchIds);
+        Set<String> allUserIds = memberships.stream().map(BranchMembership::getUserId).collect(Collectors.toSet());
+        Map<String, AppUser> usersById = allUserIds.isEmpty()
+                ? Map.of()
+                : appUserRepository.findAllById(allUserIds).stream()
+                        .collect(Collectors.toMap(AppUser::getUserId, Function.identity(), (left, right) -> left));
+        Map<String, List<AppUser>> usersByBranch = new HashMap<>();
+        for (BranchMembership m : memberships) {
+            AppUser u = usersById.get(m.getUserId());
+            if (u != null) {
+                usersByBranch.computeIfAbsent(m.getBranchId(), k -> new ArrayList<>()).add(u);
+            }
+        }
+        Comparator<AppUser> byName = Comparator.comparing(
+                user -> user.getName() == null ? "" : user.getName(), String.CASE_INSENSITIVE_ORDER);
+        return branches.stream().map(branch -> {
+            List<AppUser> people = usersByBranch.getOrDefault(branch.getId(), List.of()).stream()
+                    .sorted(byName)
+                    .toList();
             return new BranchOverview(
                     branch,
                     people.size(),
@@ -86,14 +114,11 @@ public class BranchService {
         }).toList();
     }
 
+    @Transactional(readOnly = true)
     public BranchOverview overviewOne(String clientId, String branchId) {
         Branch branch = get(clientId, branchId);
         List<AppUser> people = users(branch.getId());
-        long billCount = billRepository.countGroupedByBranch(clientId).stream()
-                .filter(row -> branch.getId().equals(row.getBranchId()))
-                .mapToLong(BillRepository.BranchBillCount::getBillCount)
-                .findFirst()
-                .orElse(0L);
+        long billCount = billRepository.countBySourceIdAndBranchId(clientId, branch.getId());
         return new BranchOverview(
                 branch,
                 people.size(),
@@ -106,6 +131,7 @@ public class BranchService {
             Branch branch, int userCount, long managedBillCount, String status, List<AppUser> users) {
     }
 
+    @Transactional(readOnly = true)
     public List<AppUser> users(String branchId) {
         List<String> ids = membershipRepository.findUserIdsByBranchId(branchId);
         if (ids.isEmpty()) {
@@ -117,6 +143,7 @@ public class BranchService {
     }
 
     /** Corporate non-admin users who can be assigned to a branch. */
+    @Transactional(readOnly = true)
     public List<AppUser> pool(String clientId, String excludeBranchId) {
         requireCorporate(clientId);
         Set<String> taken = excludeBranchId == null
@@ -130,16 +157,73 @@ public class BranchService {
                 .toList();
     }
 
+    @Transactional(readOnly = true)
     public List<String> branchIdsFor(AuthenticatedUser principal) {
         return membershipRepository.findBranchIdsByUserId(principal.userId());
     }
 
+    @Transactional(readOnly = true)
     public List<Branch> branchesForUser(String clientId, String userId) {
         requireCorporate(clientId);
         Set<String> ids = new HashSet<>(membershipRepository.findBranchIdsByUserId(userId));
+        if (ids.isEmpty()) {
+            return List.of();
+        }
         return branchRepository.findBySourceIdOrderByNameAsc(clientId).stream()
                 .filter(branch -> ids.contains(branch.getId()))
                 .toList();
+    }
+
+    /** Batch-resolves assigned branches per user for a corporate in 2 queries instead of 2N. */
+    @Transactional(readOnly = true)
+    public Map<String, List<Branch>> branchesByUser(String clientId, Collection<String> userIds) {
+        if (userIds == null || userIds.isEmpty()) {
+            return Map.of();
+        }
+        List<BranchMembership> memberships = membershipRepository.findByUserIdIn(userIds);
+        if (memberships.isEmpty()) {
+            return Map.of();
+        }
+        List<Branch> corpBranches = branchRepository.findBySourceIdOrderByNameAsc(clientId);
+        Map<String, Set<String>> branchIdsByUser = new HashMap<>();
+        for (BranchMembership m : memberships) {
+            branchIdsByUser.computeIfAbsent(m.getUserId(), k -> new HashSet<>()).add(m.getBranchId());
+        }
+        Map<String, List<Branch>> result = new HashMap<>();
+        for (Map.Entry<String, Set<String>> entry : branchIdsByUser.entrySet()) {
+            Set<String> assignedIds = entry.getValue();
+            List<Branch> ordered = corpBranches.stream()
+                    .filter(b -> assignedIds.contains(b.getId()))
+                    .toList();
+            result.put(entry.getKey(), ordered);
+        }
+        return result;
+    }
+
+    /** Batch-resolves assigned branches across multiple corporates in 2 queries for directory views. */
+    @Transactional(readOnly = true)
+    public Map<String, List<Branch>> branchesByUserAcrossOrgs(Collection<String> userIds) {
+        if (userIds == null || userIds.isEmpty()) {
+            return Map.of();
+        }
+        List<BranchMembership> memberships = membershipRepository.findByUserIdIn(userIds);
+        if (memberships.isEmpty()) {
+            return Map.of();
+        }
+        Set<String> branchIds = memberships.stream().map(BranchMembership::getBranchId).collect(Collectors.toSet());
+        Map<String, Branch> branchesById = branchRepository.findAllById(branchIds).stream()
+                .collect(Collectors.toMap(Branch::getId, Function.identity(), (left, right) -> left));
+        Map<String, List<Branch>> result = new HashMap<>();
+        for (BranchMembership m : memberships) {
+            Branch b = branchesById.get(m.getBranchId());
+            if (b != null) {
+                result.computeIfAbsent(m.getUserId(), k -> new ArrayList<>()).add(b);
+            }
+        }
+        Comparator<Branch> byName = Comparator.comparing(
+                b -> b.getName() == null ? "" : b.getName(), String.CASE_INSENSITIVE_ORDER);
+        result.replaceAll((k, list) -> list.stream().sorted(byName).toList());
+        return result;
     }
 
     @Transactional
@@ -165,15 +249,16 @@ public class BranchService {
         }
         List<String> currentIds = membershipRepository.findBranchIdsByUserId(userId);
         boolean wasEmpty = currentIds.isEmpty();
-        for (String currentId : currentIds) {
-            if (!targetIds.contains(currentId)) {
-                membershipRepository.findByUserIdAndBranchId(userId, currentId)
-                        .ifPresent(membershipRepository::delete);
+        if (targetIds.isEmpty()) {
+            if (!wasEmpty) {
+                membershipRepository.deleteAllByUserId(userId);
             }
-        }
-        for (String targetId : targetIds) {
-            if (!currentIds.contains(targetId)) {
-                link(userId, targetId);
+        } else {
+            membershipRepository.deleteByUserIdAndBranchIdNotIn(userId, targetIds);
+            for (String targetId : targetIds) {
+                if (!currentIds.contains(targetId)) {
+                    link(userId, targetId);
+                }
             }
         }
         if (wasEmpty != targetIds.isEmpty() && authSessionService != null) {
@@ -207,15 +292,20 @@ public class BranchService {
         Set<String> touchedUsers = new HashSet<>();
         for (String currentId : currentUserIds) {
             if (!targetUserIds.contains(currentId)) {
-                membershipRepository.findByUserIdAndBranchId(currentId, branchId)
-                        .ifPresent(membershipRepository::delete);
                 touchedUsers.add(currentId);
             }
         }
-        for (String targetId : targetUserIds) {
-            if (!currentUserIds.contains(targetId)) {
-                link(targetId, branchId);
-                touchedUsers.add(targetId);
+        if (targetUserIds.isEmpty()) {
+            if (!currentUserIds.isEmpty()) {
+                membershipRepository.deleteAllByBranchId(branchId);
+            }
+        } else {
+            membershipRepository.deleteByBranchIdAndUserIdNotIn(branchId, targetUserIds);
+            for (String targetId : targetUserIds) {
+                if (!currentUserIds.contains(targetId)) {
+                    link(targetId, branchId);
+                    touchedUsers.add(targetId);
+                }
             }
         }
         if (authSessionService != null) {
@@ -229,10 +319,12 @@ public class BranchService {
     @Transactional
     public Branch setBranchActive(String clientId, String branchId, boolean active) {
         Branch branch = get(clientId, branchId);
+        branchRepository.updateActiveStatus(branchId, clientId, active);
         branch.setActive(active);
-        return branchRepository.save(branch);
+        return branch;
     }
 
+    @Transactional(readOnly = true)
     public String screenRole(AppUser user) {
         if (user == null || user.getUserType() == null) {
             return null;
@@ -244,6 +336,17 @@ public class BranchService {
         return UserTypes.defaultRole(user.getUserType());
     }
 
+    public String screenRole(AppUser user, boolean hasBranch) {
+        if (user == null || user.getUserType() == null) {
+            return null;
+        }
+        if (user.hasUserType(AppUser.UserType.CORP_USER)) {
+            return UserTypes.tokenRole(user.getUserType(), hasBranch);
+        }
+        return UserTypes.defaultRole(user.getUserType());
+    }
+
+    @Transactional(readOnly = true)
     public boolean branchUserCanSee(AuthenticatedUser principal, String billBranchId) {
         if (principal == null || !"BRANCH_USER".equals(principal.role())) {
             return true;
@@ -254,6 +357,7 @@ public class BranchService {
         return membershipRepository.existsByUserIdAndBranchId(principal.userId(), billBranchId);
     }
 
+    @Transactional(readOnly = true)
     public boolean passwordSet(String userId) {
         return appUserRepository.findById(userId)
                 .map(user -> user.getPassword() != null && !user.getPassword().isBlank())
@@ -374,9 +478,9 @@ public class BranchService {
     @Transactional
     public void removeUser(String clientId, String branchId, String userId) {
         get(clientId, branchId);
-        BranchMembership membership = membershipRepository.findByUserIdAndBranchId(userId, branchId)
-                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
-        membershipRepository.delete(membership);
+        if (membershipRepository.deleteByUserIdAndBranchId(userId, branchId) == 0) {
+            throw new ResourceNotFoundException("User not found");
+        }
         if (membershipRepository.findBranchIdsByUserId(userId).isEmpty() && authSessionService != null) {
             authSessionService.revokeAllForUser(userId, "BRANCH_ROLE_CHANGED");
         }

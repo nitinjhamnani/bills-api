@@ -21,8 +21,11 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -69,13 +72,22 @@ public class ClientMyPaymentsController {
     public List<BillDtos.BillPaymentDto> dues(@PathVariable String clientId, @AuthenticationPrincipal AuthenticatedUser principal) {
         ClientScopeGuard.assertCorporateAccess(principal, clientId);
         Function<String, String> names = categoryLabels.lookup();
-        Function<String, String> branches = branchNames();
-        List<BillFetch> dues = billFetchRepository.findDues(clientId);
-        Map<String, Bill> bills = billRepository.findAllById(dues.stream().map(BillFetch::getBillId).toList()).stream()
-                .collect(Collectors.toMap(Bill::getId, Function.identity()));
+        Function<String, String> branches = branchNames(clientId);
+        boolean branchScoped = "BRANCH_USER".equals(principal.role());
+        List<String> allowedBranches = branchScoped ? branchService.branchIdsFor(principal) : null;
+        List<BillFetch> dues = branchScoped
+                ? billFetchRepository.findDuesByBranches(clientId, allowedBranches)
+                : billFetchRepository.findDues(clientId);
+        if (dues.isEmpty()) {
+            return List.of();
+        }
+        Set<String> billIds = dues.stream().map(BillFetch::getBillId).filter(Objects::nonNull).collect(Collectors.toSet());
+        Map<String, Bill> bills = billIds.isEmpty()
+                ? Map.of()
+                : billRepository.findAllById(billIds).stream()
+                        .collect(Collectors.toMap(Bill::getId, Function.identity(), (left, right) -> left));
         return dues.stream()
                 .filter(fetch -> bills.containsKey(fetch.getBillId()))
-                .filter(fetch -> visibleTo(principal, bills.get(fetch.getBillId())))
                 .map(fetch -> BillDtos.BillPaymentDto.fromDue(fetch, bills.get(fetch.getBillId()), names, branches))
                 .toList();
     }
@@ -88,39 +100,58 @@ public class ClientMyPaymentsController {
         if ("BRANCH_USER".equals(principal.role())) {
             throw new BadRequestException("A branch cannot pay bills");
         }
-        Function<String, String> branches = branchNames();
-        return clientPaymentService.payDues(clientId, request.billFetchIds(), principal.userId()).stream()
-                .map(payment -> toDto(payment, branches))
+        Function<String, String> branches = branchNames(clientId);
+        List<BillPayment> paid = clientPaymentService.payDues(clientId, request.billFetchIds(), principal.userId());
+        Map<String, Bill> bills = loadBills(paid);
+        return paid.stream()
+                .map(payment -> toDto(payment, bills, branches))
                 .toList();
     }
 
     @GetMapping("/my-payments")
     public List<BillDtos.CorpPaymentDto> payments(@PathVariable String clientId, @AuthenticationPrincipal AuthenticatedUser principal) {
         ClientScopeGuard.assertCorporateAccess(principal, clientId);
-        Function<String, String> branches = branchNames();
-        return billPaymentRepository.findByClientIdOrderByCreatedAtDesc(clientId).stream()
-                .filter(payment -> visibleTo(principal, billOf(payment)))
-                .map(payment -> toDto(payment, branches))
+        Function<String, String> branches = branchNames(clientId);
+        List<BillPayment> rows = billPaymentRepository.findByClientIdOrderByCreatedAtDesc(clientId);
+        if (rows.isEmpty()) {
+            return List.of();
+        }
+        Map<String, Bill> bills = loadBills(rows);
+        Set<String> allowedBranches = "BRANCH_USER".equals(principal.role())
+                ? new HashSet<>(branchService.branchIdsFor(principal))
+                : null;
+        return rows.stream()
+                .filter(payment -> {
+                    Bill bill = bills.get(payment.getBillId());
+                    if (bill == null) {
+                        throw new ResourceNotFoundException("Bill not found");
+                    }
+                    return allowedBranches == null
+                            || (bill.getBranchId() != null && allowedBranches.contains(bill.getBranchId()));
+                })
+                .map(payment -> toDto(payment, bills, branches))
                 .toList();
     }
 
-    private Bill billOf(BillPayment payment) {
-        return billRepository.findById(payment.getBillId()).orElseThrow(() -> new ResourceNotFoundException("Bill not found"));
-    }
-
-    private boolean visibleTo(AuthenticatedUser principal, Bill bill) {
-        if (!"BRANCH_USER".equals(principal.role())) {
-            return true;
+    private Map<String, Bill> loadBills(List<BillPayment> payments) {
+        Set<String> ids = payments.stream().map(BillPayment::getBillId).filter(Objects::nonNull).collect(Collectors.toSet());
+        if (ids.isEmpty()) {
+            return Map.of();
         }
-        return bill != null && branchService.branchUserCanSee(principal, bill.getBranchId());
+        return billRepository.findAllById(ids).stream()
+                .collect(Collectors.toMap(Bill::getId, Function.identity(), (left, right) -> left));
     }
 
-    private BillDtos.CorpPaymentDto toDto(BillPayment payment, Function<String, String> branches) {
-        return BillDtos.CorpPaymentDto.from(payment, billOf(payment), branches);
+    private BillDtos.CorpPaymentDto toDto(BillPayment payment, Map<String, Bill> bills, Function<String, String> branches) {
+        Bill bill = bills.get(payment.getBillId());
+        if (bill == null) {
+            throw new ResourceNotFoundException("Bill not found");
+        }
+        return BillDtos.CorpPaymentDto.from(payment, bill, branches);
     }
 
-    private Function<String, String> branchNames() {
-        Map<String, String> names = branchRepository.findAll().stream()
+    private Function<String, String> branchNames(String clientId) {
+        Map<String, String> names = branchRepository.findBySourceIdOrderByNameAsc(clientId).stream()
                 .collect(Collectors.toMap(Branch::getId, Branch::getName, (left, right) -> left));
         return names::get;
     }

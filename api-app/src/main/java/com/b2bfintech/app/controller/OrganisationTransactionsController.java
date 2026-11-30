@@ -41,11 +41,20 @@ public class OrganisationTransactionsController {
     @GetMapping
     public List<OrganisationTransaction> list() {
         List<PlatformTransaction> rows = platformTransactionRepository.findAllByOrderByCreatedAtDesc();
+        if (rows.isEmpty()) {
+            return List.of();
+        }
         Map<UUID, WalletAccount> wallets = walletAccountRepository.findAllById(
                         rows.stream().map(PlatformTransaction::getWalletId).collect(Collectors.toSet())).stream()
-                .collect(Collectors.toMap(WalletAccount::getId, Function.identity()));
-        Map<String, Client> clients = clientRepository.findAll().stream()
-                .collect(Collectors.toMap(Client::getId, Function.identity(), (left, right) -> left));
+                .collect(Collectors.toMap(WalletAccount::getId, Function.identity(), (left, right) -> left));
+        var counterpartyIds = wallets.values().stream()
+                .map(WalletAccount::getWalletUserId)
+                .filter(java.util.Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<String, Client> clients = counterpartyIds.isEmpty()
+                ? Map.of()
+                : clientRepository.findAllById(counterpartyIds).stream()
+                        .collect(Collectors.toMap(Client::getId, Function.identity(), (left, right) -> left));
         return rows.stream().map(row -> toDto(row, wallets.get(row.getWalletId()), clients)).toList();
     }
 

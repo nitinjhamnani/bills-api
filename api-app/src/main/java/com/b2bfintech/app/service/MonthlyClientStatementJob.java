@@ -12,10 +12,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * First of each month, IST: notify each client admin with the previous calendar month's
@@ -43,6 +46,7 @@ public class MonthlyClientStatementJob {
     }
 
     @Scheduled(cron = "${app.billing.statement.cron:0 30 8 1 * *}", zone = "Asia/Kolkata")
+    @Transactional(readOnly = true)
     public void sendPreviousMonthStatements() {
         LocalDate firstOfThisMonth = LocalDate.now(ReportDtos.IST).withDayOfMonth(1);
         LocalDate from = firstOfThisMonth.minusMonths(1);
@@ -51,13 +55,22 @@ public class MonthlyClientStatementJob {
         var rangeEnd = to.plusDays(1).atStartOfDay(ReportDtos.IST).toInstant();
 
         try {
-            for (Client client : clientRepository.findAll()) {
-                if (client.getClientType() == Client.ClientType.VENDOR) continue;
+            List<Client> corporates = clientRepository.findAllCorporates();
+            if (corporates.isEmpty()) {
+                return;
+            }
+            Map<String, List<AppUser>> adminsByCorp = tenantUserService.listActiveCorpAdmins(
+                            corporates.stream().map(Client::getId).toList())
+                    .stream()
+                    .collect(Collectors.groupingBy(AppUser::getUserOrgId));
+            for (Client client : corporates) {
+                List<AppUser> admins = adminsByCorp.getOrDefault(client.getId(), List.of());
+                if (admins.isEmpty()) {
+                    continue;
+                }
                 ReportDtos.WalletStatementDto statement =
                         reportQueryService.walletStatement(client.getId(), rangeStart, rangeEnd);
-                for (AppUser admin : tenantUserService.listForClient(client.getId())) {
-                    if (!admin.hasUserType(AppUser.UserType.CORP_ADMIN)) continue;
-                    if (admin.getStatus() != AppUser.UserStatus.ACTIVE) continue;
+                for (AppUser admin : admins) {
                     Map<String, String> data = new LinkedHashMap<>();
                     data.put("clientId", client.getId().toString());
                     data.put("clientName", client.getClientName());

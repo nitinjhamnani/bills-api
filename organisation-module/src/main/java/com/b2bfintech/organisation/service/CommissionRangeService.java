@@ -21,6 +21,7 @@ public class CommissionRangeService {
         this.rangeRepository = rangeRepository;
     }
 
+    @Transactional(readOnly = true)
     public List<CommissionAmountRange> list() {
         return rangeRepository.findAllByOrderByMinAmountAsc();
     }
@@ -54,13 +55,14 @@ public class CommissionRangeService {
         if (active) {
             assertNoOverlap(range.getMinAmount(), range.getMaxAmount(), range.getId());
         }
+        rangeRepository.updateActiveStatus(id, active);
         range.setActive(active);
-        return rangeRepository.save(range);
+        return range;
     }
 
     private void assertNoOverlap(BigDecimal min, BigDecimal max, UUID ignoreId) {
-        for (CommissionAmountRange existing : rangeRepository.findAll()) {
-            if (!existing.isActive() || existing.getId().equals(ignoreId)) {
+        for (CommissionAmountRange existing : rangeRepository.findByActiveTrue()) {
+            if (existing.getId().equals(ignoreId)) {
                 continue;
             }
             if (overlaps(min, max, existing.getMinAmount(), existing.getMaxAmount())) {

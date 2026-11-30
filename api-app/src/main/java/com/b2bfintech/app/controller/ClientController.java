@@ -93,19 +93,17 @@ public class ClientController {
     @Transactional
     public ClientDto create(@Valid @RequestBody CreateClientRequest request,
                             @AuthenticationPrincipal AuthenticatedUser principal) {
+        String onboardedBy = (principal != null && principal.userId() != null) ? "ORG_ADMIN" : null;
+        String onboardedById = (principal != null) ? principal.userId() : null;
         Client client = clientService.create(
                 request.clientName(),
                 request.phoneNumber(),
                 request.email(),
                 request.clientType(),
                 request.corporateKind(),
-                request.contactPersonName());
-        if (principal != null && principal.userId() != null) {
-            client.setOnboardedBy("ORG_ADMIN");
-            client.setOnboardedById(principal.userId());
-            client = clientService.save(client);
-        }
-        onboardingService.ensure(client.getId());
+                request.contactPersonName(),
+                onboardedBy,
+                onboardedById);
         if (client.getClientType() == Client.ClientType.VENDOR) {
             if (request.password() != null && !request.password().isBlank()) {
                 if (request.password().length() < 6 || request.password().length() > 72) {
@@ -120,7 +118,7 @@ public class ClientController {
         } else {
             creditOpeningBalance(client, request.openingBalance(), principal == null ? null : principal.userId());
         }
-        return toDto(client);
+        return toDto(client, 0L, null);
     }
 
     @GetMapping
@@ -131,8 +129,23 @@ public class ClientController {
             branchCounts.put(row.getSourceId(), row.getBranchCount());
         }
         Map<String, BigDecimal> limits = dailyLimitService.limits();
-        return clientService.listAll().stream()
-                .map(client -> toDto(client, branchCounts.getOrDefault(client.getId(), 0L), capOnly(client, limits)))
+        List<Client> clients = clientService.listAll();
+        Set<String> salesIds = clients.stream()
+                .map(Client::getSalesUserId)
+                .filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
+        Map<String, String> salesNames = salesIds.isEmpty()
+                ? Map.of()
+                : appUserRepository.findAllById(salesIds).stream()
+                        .collect(java.util.stream.Collectors.toMap(
+                                AppUser::getUserId, AppUser::getName, (left, right) -> left));
+        return clients.stream()
+                .map(client -> ClientDto.from(
+                        client,
+                        ClientOnboarding.from(client),
+                        client.getSalesUserId() == null ? null : salesNames.get(client.getSalesUserId()),
+                        branchCounts.getOrDefault(client.getId(), 0L),
+                        capOnly(client, limits)))
                 .toList();
     }
 
@@ -171,6 +184,7 @@ public class ClientController {
 
     @PatchMapping("/{id}/status")
     @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
+    @Transactional
     public ClientDto setStatus(@PathVariable String id, @RequestBody StatusRequest request) {
         Client.ClientStatus status = Client.ClientStatus.valueOf(request.status());
         if (status == Client.ClientStatus.ACTIVE) {
@@ -199,6 +213,7 @@ public class ClientController {
     @PostMapping("/{id}/users")
     @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
     @ResponseStatus(HttpStatus.CREATED)
+    @Transactional
     public ClientUserDto addUser(@PathVariable String id, @Valid @RequestBody AddClientUserRequest request) {
         Client client = clientService.getById(id);
         Set<String> allowedRoles = client.getClientType() == Client.ClientType.VENDOR
@@ -213,16 +228,10 @@ public class ClientController {
                     : "Mark the corporate as active before creating users");
         }
         String rawEmail = (request.email() == null || request.email().isBlank()) ? null : request.email().trim();
-        AppUser user = provisioningService.createClientUser(
-                request.phoneNumber(), request.fullName(), request.role(), client, rawEmail, request.password());
-        List<Branch> assigned = List.of();
-        if (client.getClientType() == Client.ClientType.CORPORATE
-                && request.branchId() != null
-                && !request.branchId().isBlank()) {
-            branchService.assignUser(id, request.branchId().trim(), user.getUserId());
-            assigned = branchService.branchesForUser(id, user.getUserId());
-        }
-        return ClientUserDto.from(user, branchService.screenRole(user), assigned);
+        var provisioned = provisioningService.createClientUserWithBranches(
+                request.phoneNumber(), request.fullName(), request.role(), client, rawEmail, request.password(),
+                request.branchId());
+        return ClientUserDto.from(provisioned.user(), provisioned.screenRole(), provisioned.branches());
     }
 
     @GetMapping("/{id}/users")
@@ -230,11 +239,18 @@ public class ClientController {
     public List<ClientUserDto> listUsers(@PathVariable String id) {
         Client client = clientService.getById(id);
         boolean corporate = client.getClientType() == Client.ClientType.CORPORATE;
-        return tenantUserService.listForClient(id).stream()
-                .map(user -> ClientUserDto.from(
-                        user,
-                        branchService.screenRole(user),
-                        corporate ? branchService.branchesForUser(id, user.getUserId()) : List.of()))
+        List<AppUser> users = tenantUserService.listForClient(id);
+        Map<String, List<Branch>> branchesByUser = corporate
+                ? branchService.branchesByUser(id, users.stream().map(AppUser::getUserId).toList())
+                : Map.of();
+        return users.stream()
+                .map(user -> {
+                    List<Branch> assigned = branchesByUser.getOrDefault(user.getUserId(), List.of());
+                    return ClientUserDto.from(
+                            user,
+                            branchService.screenRole(user, !assigned.isEmpty()),
+                            assigned);
+                })
                 .toList();
     }
 
@@ -431,7 +447,7 @@ public class ClientController {
                     .map(AppUser::getName)
                     .orElse(null);
         }
-        return ClientDto.from(client, onboardingService.get(client.getId()), salesPersonName, branchCount, limit);
+        return ClientDto.from(client, ClientOnboarding.from(client), salesPersonName, branchCount, limit);
     }
 
     private VendorDailyLimitService.Snapshot capOnly(Client client, Map<String, BigDecimal> limits) {

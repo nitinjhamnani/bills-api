@@ -18,21 +18,21 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.Map;
+import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * Saves a fetch only when the provider returns HTTP 200. Any other status leaves the bill as it
- * was, with no fetch row.
+ * was, with no fetch row. Provider HTTPS calls execute strictly outside DB transactions.
  */
 @Service
 public class BillFetchResolutionService {
@@ -46,8 +46,10 @@ public class BillFetchResolutionService {
     private final CategoryOperatorRepository operatorRepository;
     private final ObjectMapper objectMapper;
     private final ObjectProvider<ClientPaymentService> clientPaymentServiceProvider;
+    private final TransactionTemplate txTemplate;
     private final TransactionTemplate newTransaction;
 
+    @Autowired
     public BillFetchResolutionService(
             BillRepository billRepository, BillFetchRepository billFetchRepository,
             BillingProvider billingProvider, BillActivityLogService activityLogService,
@@ -61,8 +63,14 @@ public class BillFetchResolutionService {
         this.operatorRepository = operatorRepository;
         this.objectMapper = objectMapper;
         this.clientPaymentServiceProvider = clientPaymentServiceProvider;
-        this.newTransaction = new TransactionTemplate(transactionManager);
-        this.newTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        if (transactionManager != null) {
+            this.txTemplate = new TransactionTemplate(transactionManager);
+            this.newTransaction = new TransactionTemplate(transactionManager);
+            this.newTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        } else {
+            this.txTemplate = null;
+            this.newTransaction = null;
+        }
     }
 
     /** Reads the current due bill and does not save it. Settlement uses this so a check cannot open a new cycle. */
@@ -94,7 +102,6 @@ public class BillFetchResolutionService {
     public record ProviderCheck(Integer httpStatus, String body, java.math.BigDecimal amount, String error) {
     }
 
-    @Transactional
     public Bill fetchAndResolve(Bill bill) {
         try {
             BbpsProvider.BillFetchCommand command = commandFor(bill);
@@ -125,12 +132,17 @@ public class BillFetchResolutionService {
     private BbpsProvider.BillFetchCommand commandOrThrow(Bill bill) {
         String operatorId = bill.getOperatorId();
         if (operatorId == null || operatorId.isBlank()) {
-            operatorId = operatorRepository.findActiveByCategory(bill.getCategoryId()).stream()
+            String resolved = operatorRepository.findActiveByCategory(bill.getCategoryId()).stream()
                     .filter(operator -> bill.getOperatorName().equals(operator.operatorName()))
                     .map(operator -> operator.operatorId())
                     .findFirst()
                     .orElse(null);
-            bill.setOperatorId(operatorId);
+            if (resolved != null && !resolved.isBlank()) {
+                operatorId = resolved;
+                bill.setOperatorId(resolved);
+                String billId = bill.getId();
+                inTx(() -> billRepository.backfillOperatorId(billId, resolved));
+            }
         }
         if (operatorId == null || operatorId.isBlank()) {
             throw new BillFetchFailedException("Bill is not linked to a provider biller", false);
@@ -165,37 +177,26 @@ public class BillFetchResolutionService {
             fetch.setFetchRemarks(due
                     ? "Fetched Successfully"
                     : "The biller reports this period is already paid");
-            fetch = billFetchRepository.save(fetch);
-            bill.setLatestFetch(fetch);
-            billRepository.save(bill);
-            activityLogService.log(bill.getId(), null, BillPaymentLog.EventType.FETCH_SUCCESS,
-                    due ? "Fetched - due Rs." + fetched.amount() : "The biller reports this period is already paid", null);
+            BillFetch savedFetch = inTx(() -> {
+                BillFetch persisted = billFetchRepository.save(fetch);
+                billRepository.updateLatestFetch(bill.getId(), persisted, bill.getOperatorId());
+                bill.setLatestFetch(persisted);
+                activityLogService.log(bill.getId(), null, BillPaymentLog.EventType.FETCH_SUCCESS,
+                        due ? "Fetched - due Rs." + fetched.amount() : "The biller reports this period is already paid", null);
+                return persisted;
+            });
             if (due && bill.isAutoPayEnabled() && bill.getSourceType() == Bill.SourceType.CORP) {
                 ClientPaymentService paymentService = clientPaymentServiceProvider.getIfAvailable();
                 if (paymentService != null) {
-                    BillFetch savedFetch = fetch;
                     String clientId = bill.getClientId();
-                    java.util.UUID fetchId = savedFetch.getBillFetchId();
+                    UUID fetchId = savedFetch.getBillFetchId();
                     String actorId = bill.getUserId();
                     String billId = bill.getId();
-                    Runnable autoPay = () -> {
-                        try {
-                            newTransaction.executeWithoutResult(
-                                    status -> paymentService.payDue(clientId, fetchId, actorId));
-                            savedFetch.setBillPaymentStatus(BillFetch.PaymentStatus.PAID);
-                        } catch (RuntimeException autoPayEx) {
-                            log.info("Auto-pay skipped for bill {}: {}", billId, autoPayEx.getMessage());
-                        }
-                    };
-                    if (TransactionSynchronizationManager.isSynchronizationActive()) {
-                        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                            @Override
-                            public void afterCommit() {
-                                autoPay.run();
-                            }
-                        });
-                    } else {
-                        autoPay.run();
+                    try {
+                        inNewTx(() -> paymentService.payDue(clientId, fetchId, actorId));
+                        savedFetch.setBillPaymentStatus(BillFetch.PaymentStatus.PAID);
+                    } catch (RuntimeException autoPayEx) {
+                        log.info("Auto-pay skipped for bill {}: {}", billId, autoPayEx.getMessage());
                     }
                 }
             }
@@ -206,17 +207,35 @@ public class BillFetchResolutionService {
             fetch.setBillPaymentStatus(BillFetch.PaymentStatus.PENDING);
             fetch.setFetchStatus(BillFetch.FetchStatus.FAILED);
             fetch.setFetchRemarks(abbreviate(remarks));
-            fetch = billFetchRepository.save(fetch);
-            bill.setLatestFetch(fetch);
-            billRepository.save(bill);
-            activityLogService.log(
-                    bill.getId(),
-                    null,
-                    permanent ? BillPaymentLog.EventType.FETCH_FAILED_PERMANENT : BillPaymentLog.EventType.FETCH_FAILED_TRANSIENT,
-                    abbreviate(remarks),
-                    null);
+            inTx(() -> {
+                BillFetch persisted = billFetchRepository.save(fetch);
+                billRepository.updateLatestFetch(bill.getId(), persisted, bill.getOperatorId());
+                bill.setLatestFetch(persisted);
+                activityLogService.log(
+                        bill.getId(),
+                        null,
+                        permanent ? BillPaymentLog.EventType.FETCH_FAILED_PERMANENT : BillPaymentLog.EventType.FETCH_FAILED_TRANSIENT,
+                        abbreviate(remarks),
+                        null);
+                return persisted;
+            });
         }
         return bill;
+    }
+
+    private <T> T inTx(Supplier<T> action) {
+        if (txTemplate == null) {
+            return action.get();
+        }
+        return txTemplate.execute(status -> action.get());
+    }
+
+    private void inNewTx(Runnable action) {
+        if (newTransaction == null) {
+            action.run();
+            return;
+        }
+        newTransaction.executeWithoutResult(status -> action.run());
     }
 
     private Map<String, String> readParameters(Bill bill) {

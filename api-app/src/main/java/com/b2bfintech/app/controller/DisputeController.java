@@ -62,13 +62,13 @@ public class DisputeController {
         BillPayment payment = billPaymentRepository.findById(billPaymentId)
                 .orElseThrow(() -> new ResourceNotFoundException("Bill payment not found"));
         ClientScopeGuard.assertCorporateAccess(principal, payment.getClientId());
-        return disputeService.listForBillPayment(billPaymentId).stream().map(this::toDto).toList();
+        return toDtos(disputeService.listForBillPayment(billPaymentId));
     }
 
     @GetMapping("/api/v1/paytrix/disputes")
     @PreAuthorize("hasAnyRole('ORGANISATION_ADMIN','CHECKER','MAKER','VIEWER')")
     public List<DisputeDto> listAll() {
-        return disputeService.listAll().stream().map(this::toDto).toList();
+        return toDtos(disputeService.listAll());
     }
 
     @PostMapping("/api/v1/paytrix/disputes/{id}/resolve")
@@ -78,26 +78,59 @@ public class DisputeController {
         return toDto(disputeService.resolve(id, request.valid(), request.notes(), principal.phoneNumber(), principal.userId()));
     }
 
-    private DisputeDto toDto(BillDispute d) {
-        BillPayment payment = billPaymentRepository.findById(d.getBillPaymentId()).orElse(null);
-        BillDtos.BillPaymentDto billPaymentDto = null;
-        String clientId = null;
-        String clientName = null;
-        String clientCode = null;
-        if (payment != null) {
-            Bill bill = billRepository.findById(payment.getBillId()).orElse(null);
-            if (bill != null) {
-                Function<String, String> names = categoryLabels.lookup();
-                billPaymentDto = BillDtos.BillPaymentDto.from(payment, bill, names);
-            }
-            clientId = payment.getClientId().toString();
-            var client = clientRepository.findById(payment.getClientId()).orElse(null);
-            clientName = client != null ? client.getClientName() : "Unknown client";
-            clientCode = client != null ? client.getClientCode() : null;
+    private List<DisputeDto> toDtos(List<BillDispute> disputes) {
+        if (disputes.isEmpty()) {
+            return List.of();
         }
-        return new DisputeDto(d.getId().toString(), d.getBillPaymentId().toString(), d.getReason(),
-                d.getStatus().name(), d.getResolutionNotes(), d.getRaisedBy(), d.getResolvedBy(),
-                d.getCreatedAt(), clientId, clientName, clientCode, billPaymentDto);
+        Function<String, String> names = categoryLabels.lookup();
+        java.util.Set<UUID> paymentIds = disputes.stream()
+                .map(BillDispute::getBillPaymentId)
+                .filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
+        java.util.Map<UUID, BillPayment> paymentsById = paymentIds.isEmpty()
+                ? java.util.Map.of()
+                : billPaymentRepository.findAllById(paymentIds).stream()
+                        .collect(java.util.stream.Collectors.toMap(
+                                BillPayment::getId, Function.identity(), (left, right) -> left));
+        java.util.Set<String> billIds = paymentsById.values().stream()
+                .map(BillPayment::getBillId)
+                .filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
+        java.util.Map<String, Bill> billsById = billIds.isEmpty()
+                ? java.util.Map.of()
+                : billRepository.findAllById(billIds).stream()
+                        .collect(java.util.stream.Collectors.toMap(
+                                Bill::getId, Function.identity(), (left, right) -> left));
+        var clientsById = BillDtos.clientsById(
+                clientRepository,
+                paymentsById.values().stream().map(BillPayment::getClientId).toList());
+        return disputes.stream()
+                .map(d -> {
+                    BillPayment payment = paymentsById.get(d.getBillPaymentId());
+                    BillDtos.BillPaymentDto billPaymentDto = null;
+                    String clientId = null;
+                    String clientName = null;
+                    String clientCode = null;
+                    if (payment != null) {
+                        Bill bill = billsById.get(payment.getBillId());
+                        if (bill != null) {
+                            billPaymentDto = BillDtos.BillPaymentDto.from(payment, bill, names);
+                        }
+                        clientId = payment.getClientId();
+                        var client = clientsById.get(clientId);
+                        clientName = client != null ? client.getClientName() : "Unknown client";
+                        clientCode = client != null ? client.getClientCode() : null;
+                    }
+                    return new DisputeDto(
+                            d.getId().toString(), d.getBillPaymentId().toString(), d.getReason(),
+                            d.getStatus().name(), d.getResolutionNotes(), d.getRaisedBy(), d.getResolvedBy(),
+                            d.getCreatedAt(), clientId, clientName, clientCode, billPaymentDto);
+                })
+                .toList();
+    }
+
+    private DisputeDto toDto(BillDispute d) {
+        return toDtos(List.of(d)).get(0);
     }
 
     public record RaiseRequest(@NotBlank String reason) {

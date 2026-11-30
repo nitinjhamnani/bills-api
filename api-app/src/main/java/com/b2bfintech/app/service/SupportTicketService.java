@@ -63,12 +63,13 @@ public class SupportTicketService {
     @Transactional
     public SupportTicket pickUp(UUID id, String actor) {
         SupportTicket ticket = getOrThrow(id);
-        if (!isStatus(ticket, SupportTicket.Status.OPEN)) {
+        Instant now = Instant.now();
+        if (repository.pickUp(id, actor, now) == 0) {
             throw new BadRequestException("Ticket is not open");
         }
         ticket.setStatus(SupportTicket.Status.IN_PROGRESS);
         ticket.setPickedUpBy(actor);
-        ticket = repository.save(ticket);
+        ticket.setUpdatedAt(now);
         writeMessage(
                 ticket.getId(), SupportTicketMessage.AuthorSide.SYSTEM, null, "System",
                 "Ticket picked up");
@@ -78,13 +79,14 @@ public class SupportTicketService {
     @Transactional
     public SupportTicket resolve(UUID id, String actor, String resolutionNotes, String authorUserId, String authorName) {
         SupportTicket ticket = getOrThrow(id);
-        if (isStatus(ticket, SupportTicket.Status.RESOLVED)) {
+        Instant now = Instant.now();
+        if (repository.resolve(id, actor, resolutionNotes, now) == 0) {
             throw new BadRequestException("Ticket is already resolved");
         }
         ticket.setStatus(SupportTicket.Status.RESOLVED);
         ticket.setResolvedBy(actor);
         ticket.setResolutionNotes(resolutionNotes);
-        ticket = repository.save(ticket);
+        ticket.setUpdatedAt(now);
         writeMessage(
                 ticket.getId(), SupportTicketMessage.AuthorSide.SYSTEM, null, "System",
                 "Ticket resolved");
@@ -139,14 +141,17 @@ public class SupportTicketService {
         return messageRepository.findByTicketIdOrderByCreatedAtAsc(ticketId);
     }
 
+    @Transactional(readOnly = true)
     public List<SupportTicket> listForClient(String clientId) {
         return repository.findByClientIdOrderByCreatedAtDesc(clientId);
     }
 
+    @Transactional(readOnly = true)
     public List<SupportTicket> listAll() {
         return repository.findAllByOrderByCreatedAtDesc();
     }
 
+    @Transactional(readOnly = true)
     public SupportTicket getForClient(String clientId, UUID ticketId) {
         SupportTicket ticket = getOrThrow(ticketId);
         if (!ticket.getClientId().equals(clientId)) {
@@ -158,17 +163,18 @@ public class SupportTicketService {
     @Transactional
     public void markRead(UUID ticketId, String userId) {
         if (userId == null || userId.isBlank()) return;
-        SupportTicketRead read = readRepository.findByTicketIdAndUserId(ticketId, userId)
-                .orElseGet(() -> {
-                    SupportTicketRead created = new SupportTicketRead();
-                    created.setTicketId(ticketId);
-                    created.setUserId(userId);
-                    return created;
-                });
-        read.setLastReadAt(Instant.now());
-        readRepository.save(read);
+        Instant now = Instant.now();
+        if (readRepository.touchLastRead(ticketId, userId, now) > 0) {
+            return;
+        }
+        SupportTicketRead created = new SupportTicketRead();
+        created.setTicketId(ticketId);
+        created.setUserId(userId);
+        created.setLastReadAt(now);
+        readRepository.save(created);
     }
 
+    @Transactional(readOnly = true)
     public Map<UUID, Boolean> unreadByTicket(
             String userId, SupportTicketMessage.AuthorSide incomingSide, Collection<UUID> ticketIds) {
         Map<UUID, Boolean> unread = new HashMap<>();
@@ -182,11 +188,12 @@ public class SupportTicketService {
             return unread;
         }
         Map<UUID, Instant> latestIncoming = new HashMap<>();
-        for (SupportTicketMessage message : messageRepository.findByTicketIdInOrderByCreatedAtDesc(ticketIds)) {
-            if (message.getAuthorSide() != incomingSide) {
-                continue;
-            }
-            latestIncoming.putIfAbsent(message.getTicketId(), message.getCreatedAt());
+        for (SupportTicketMessageRepository.TicketLatestTime row
+                : messageRepository.findLatestMessageTimesByTicketIdInAndAuthorSide(ticketIds, incomingSide)) {
+            latestIncoming.put(row.getTicketId(), row.getLatestAt());
+        }
+        if (latestIncoming.isEmpty()) {
+            return unread;
         }
         Map<UUID, Instant> lastRead = new HashMap<>();
         for (SupportTicketRead read : readRepository.findByUserIdAndTicketIdIn(userId, ticketIds)) {
@@ -203,17 +210,33 @@ public class SupportTicketService {
         return unread;
     }
 
+    @Transactional(readOnly = true)
     public int unreadTicketCount(String userId, SupportTicketMessage.AuthorSide incomingSide, List<SupportTicket> tickets) {
         return (int) unreadByTicket(userId, incomingSide, tickets.stream().map(SupportTicket::getId).toList())
                 .values().stream().filter(Boolean::booleanValue).count();
     }
 
+    @Transactional(readOnly = true)
+    public int unreadCountForClient(String userId, String clientId) {
+        List<UUID> ticketIds = repository.findIdsByClientId(clientId);
+        return (int) unreadByTicket(userId, SupportTicketMessage.AuthorSide.ORGANISATION, ticketIds)
+                .values().stream().filter(Boolean::booleanValue).count();
+    }
+
+    @Transactional(readOnly = true)
+    public int unreadCountForOrganisation(String userId) {
+        List<UUID> ticketIds = repository.findAllIds();
+        return (int) unreadByTicket(userId, SupportTicketMessage.AuthorSide.CLIENT, ticketIds)
+                .values().stream().filter(Boolean::booleanValue).count();
+    }
+
+    @Transactional(readOnly = true)
     public Map<UUID, SupportTicketMessage> latestMessages(Collection<UUID> ticketIds) {
         if (ticketIds == null || ticketIds.isEmpty()) {
             return Map.of();
         }
         Map<UUID, SupportTicketMessage> latest = new LinkedHashMap<>();
-        for (SupportTicketMessage message : messageRepository.findByTicketIdInOrderByCreatedAtDesc(ticketIds)) {
+        for (SupportTicketMessage message : messageRepository.findLatestMessagesByTicketIdIn(ticketIds)) {
             latest.putIfAbsent(message.getTicketId(), message);
         }
         return latest;

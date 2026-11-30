@@ -2,10 +2,12 @@ package com.b2bfintech.billing.repository;
 
 import com.b2bfintech.billing.entity.CashbackPayment;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.math.BigDecimal;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 
@@ -43,4 +45,12 @@ public interface CashbackPaymentRepository extends JpaRepository<CashbackPayment
     BigDecimal sumForAgent(
             @Param("agentUserId") String agentUserId,
             @Param("payeeType") CashbackPayment.PayeeType payeeType);
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("delete from CashbackPayment cp where cp.corporateId = :corpId")
+    int deleteByCorporateId(@Param("corpId") String corpId);
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("delete from CashbackPayment cp where cp.billPaymentId in :paymentIds")
+    int deleteByBillPaymentIdIn(@Param("paymentIds") Collection<UUID> paymentIds);
 }

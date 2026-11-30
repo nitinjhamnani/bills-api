@@ -56,8 +56,7 @@ public class ClientSupportTicketController {
     @GetMapping("/unread-summary")
     public UnreadSummaryDto unreadSummary(@PathVariable String clientId, @AuthenticationPrincipal AuthenticatedUser principal) {
         ClientScopeGuard.assertCanAccess(principal, clientId);
-        return new UnreadSummaryDto(service.unreadTicketCount(
-                principal.userId(), SupportTicketMessage.AuthorSide.ORGANISATION, service.listForClient(clientId)));
+        return new UnreadSummaryDto(service.unreadCountForClient(principal.userId(), clientId));
     }
 
     @GetMapping("/{id}")

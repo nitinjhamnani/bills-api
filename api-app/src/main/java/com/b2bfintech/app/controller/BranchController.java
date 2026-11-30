@@ -301,7 +301,7 @@ public class BranchController {
         ClientScopeGuard.assertCorporateAccess(principal, clientId);
         AppUser user = branchService.addUser(
                 clientId, branchId, request.phoneNumber(), request.userName(), request.userPassword());
-        return BranchUserDto.from(user, branchService.passwordSet(user.getId()));
+        return BranchUserDto.from(user, hasPassword(user));
     }
 
     @PostMapping("/branches/{branchId}/users/assign")
@@ -311,7 +311,7 @@ public class BranchController {
                                            @AuthenticationPrincipal AuthenticatedUser principal) {
         ClientScopeGuard.assertCorporateAccess(principal, clientId);
         return branchService.assignUsers(clientId, branchId, request.userIds()).stream()
-                .map(user -> BranchUserDto.from(user, branchService.passwordSet(user.getId())))
+                .map(user -> BranchUserDto.from(user, hasPassword(user)))
                 .toList();
     }
 
@@ -336,17 +336,12 @@ public class BranchController {
         String name = branches.size() == 1
                 ? branches.get(0).getName()
                 : branches.stream().map(Branch::getName).collect(Collectors.joining(", "));
-        List<Bill> bills = billRepository.findByClientIdOrderByCreatedAtDesc(clientId).stream()
-                .filter(bill -> branchIds.contains(bill.getBranchId()))
-                .toList();
-        Set<String> billIds = bills.stream().map(Bill::getId).collect(Collectors.toSet());
-        List<com.b2bfintech.billing.entity.BillFetch> pending = billFetchRepository.findDues(clientId).stream()
-                .filter(fetch -> billIds.contains(fetch.getBillId()))
-                .toList();
+        int managedBillCount = Math.toIntExact(billRepository.countByClientIdAndBranchIdIn(clientId, branchIds));
+        List<com.b2bfintech.billing.entity.BillFetch> pending = billFetchRepository.findDuesByBranches(clientId, branchIds);
         BigDecimal pendingAmount = pending.stream()
                 .map(fetch -> fetch.getBillAmount() == null ? BigDecimal.ZERO : fetch.getBillAmount())
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
-        return new BranchHomeDto(name, bills.size(), pending.size(), pendingAmount, branches.size());
+        return new BranchHomeDto(name, managedBillCount, pending.size(), pendingAmount, branches.size());
     }
 
     public record BranchRequest(
@@ -395,7 +390,7 @@ public class BranchController {
     private BranchDto toOverviewDto(BranchService.BranchOverview overview) {
         Branch branch = overview.branch();
         List<BranchUserDto> users = (overview.users() == null ? List.<AppUser>of() : overview.users()).stream()
-                .map(user -> BranchUserDto.from(user, branchService.passwordSet(user.getId())))
+                .map(user -> BranchUserDto.from(user, hasPassword(user)))
                 .toList();
         return new BranchDto(
                 branch.getId(),
@@ -408,6 +403,10 @@ public class BranchController {
                 overview.userCount(),
                 overview.status(),
                 users);
+    }
+
+    private static boolean hasPassword(AppUser user) {
+        return user != null && user.getPassword() != null && !user.getPassword().isBlank();
     }
 
     public record BranchUserDto(

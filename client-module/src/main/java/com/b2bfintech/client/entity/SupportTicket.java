@@ -12,6 +12,7 @@ import jakarta.persistence.Table;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.DynamicUpdate;
 
 import java.time.Instant;
 import java.util.UUID;
@@ -19,6 +20,7 @@ import java.util.UUID;
 /** A support ticket a client raises for the organisation to see and resolve. */
 @Entity
 @Table(name = "support_ticket")
+@DynamicUpdate
 @Getter
 @Setter
 @NoArgsConstructor

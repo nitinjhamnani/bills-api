@@ -12,6 +12,7 @@ import jakarta.persistence.Table;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.DynamicUpdate;
 
 import java.time.Instant;
 import java.util.UUID;
@@ -19,6 +20,7 @@ import java.util.UUID;
 /** A customer-disputed bill payment a client raises on the customer's behalf (implementation plan &sect;8). */
 @Entity
 @Table(name = "bill_dispute")
+@DynamicUpdate
 @Getter
 @Setter
 @NoArgsConstructor

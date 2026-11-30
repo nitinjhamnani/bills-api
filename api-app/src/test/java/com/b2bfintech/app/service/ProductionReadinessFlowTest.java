@@ -93,6 +93,7 @@ class ProductionReadinessFlowTest {
         fee.setEnabled(true);
 
         when(billFetchRepository.findById(fetchId)).thenReturn(Optional.of(fetch));
+        when(billFetchRepository.claimForPayment(fetchId)).thenReturn(1);
         when(billRepository.findById("GQHGSA7PFA")).thenReturn(Optional.of(bill));
         when(billPaymentRepository.findByBillFetchBillFetchId(fetchId)).thenReturn(Optional.empty());
         when(categoryRepository.findById(categoryPk)).thenReturn(Optional.of(categoryEntity));

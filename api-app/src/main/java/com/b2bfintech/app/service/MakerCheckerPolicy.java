@@ -3,14 +3,21 @@ package com.b2bfintech.app.service;
 import com.b2bfintech.billing.entity.BillPayment;
 import com.b2bfintech.billing.entity.BillPaymentLog;
 import com.b2bfintech.billing.repository.BillPaymentLogRepository;
+import com.b2bfintech.billing.repository.BillPaymentRow;
 import com.b2bfintech.common.security.AuthenticatedUser;
 import com.b2bfintech.organisation.entity.ApprovalRule;
 import com.b2bfintech.organisation.service.ApprovalRuleService;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Enforces the organisation approval-rule thresholds on bill settlement and wallet top-up
@@ -31,8 +38,66 @@ public class MakerCheckerPolicy {
         this.logRepository = logRepository;
     }
 
+    /** Preloads rule + latest pick-up actors in 2 queries total for an entire payment queue. */
+    @Transactional(readOnly = true)
+    public BatchSettlementContext prepareBatchContext(Collection<BillPaymentRow> rows) {
+        ApprovalRule rule = approvalRuleService.get(ApprovalRule.ActionType.BILL_PAYMENT);
+        List<UUID> inProcessIds = rows == null ? List.of() : rows.stream()
+                .filter(row -> !row.isWithVendor() && row.orgStatus() == BillPayment.OrgStatus.IN_PROCESS)
+                .map(BillPaymentRow::id)
+                .toList();
+        Map<UUID, String> pickers = new HashMap<>();
+        if (!inProcessIds.isEmpty()) {
+            for (BillPaymentLog entry : logRepository.findByBillPaymentIdInAndEventTypeOrderByCreatedAtDesc(
+                    inProcessIds, BillPaymentLog.EventType.ORG_PICKED_UP)) {
+                if (entry.getBillPaymentId() != null) {
+                    pickers.putIfAbsent(entry.getBillPaymentId(), entry.getActor());
+                }
+            }
+        }
+        return new BatchSettlementContext(rule, pickers);
+    }
+
+    public record BatchSettlementContext(ApprovalRule rule, Map<UUID, String> pickersByPaymentId) {
+        private boolean requiresApproval(BigDecimal amount) {
+            if (rule == null || rule.getRequiredApproverCount() <= 0) {
+                return false;
+            }
+            BigDecimal safe = amount == null ? BigDecimal.ZERO : amount;
+            return safe.compareTo(rule.getMinAmount()) >= 0;
+        }
+
+        public boolean awaitingChecker(BillPaymentRow row) {
+            if (row.isWithVendor()) {
+                return false;
+            }
+            return row.orgStatus() == BillPayment.OrgStatus.IN_PROCESS
+                    && requiresApproval(row.billAmount());
+        }
+
+        public boolean canSettleBill(AuthenticatedUser user, BillPaymentRow row) {
+            if (user == null || row.isWithVendor() || row.orgStatus() != BillPayment.OrgStatus.IN_PROCESS) {
+                return false;
+            }
+            if (!MONEY_ROLES.contains(user.role())) {
+                return false;
+            }
+            if (!requiresApproval(row.billAmount())) {
+                return true;
+            }
+            if ("SUPER_ADMIN".equals(user.role()) || "ORGANISATION_ADMIN".equals(user.role())) {
+                return true;
+            }
+            if (!"CHECKER".equals(user.role())) {
+                return false;
+            }
+            String picker = pickersByPaymentId.get(row.id());
+            return !isSameActor(user, picker);
+        }
+    }
+
     /** Who last picked this bill up, from the activity log. */
-    private String pickedUpBy(java.util.UUID paymentId) {
+    private String pickedUpBy(UUID paymentId) {
         return logRepository.findByBillPaymentIdOrderByCreatedAtDesc(paymentId).stream()
                 .filter(entry -> entry.getEventType() == BillPaymentLog.EventType.ORG_PICKED_UP)
                 .map(BillPaymentLog::getActor)
@@ -40,6 +105,7 @@ public class MakerCheckerPolicy {
                 .orElse(null);
     }
 
+    @Transactional(readOnly = true)
     public boolean requiresApproval(ApprovalRule.ActionType actionType, BigDecimal amount) {
         return approvalRuleService.requiresApproval(actionType, amount == null ? BigDecimal.ZERO : amount);
     }

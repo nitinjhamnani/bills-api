@@ -13,6 +13,7 @@ import com.b2bfintech.organisation.repository.BranchMembershipRepository;
 import com.b2bfintech.organisation.repository.ClientRepository;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.UUID;
@@ -49,6 +50,7 @@ public class AuthService {
         this.loginAttemptLimiter = loginAttemptLimiter;
     }
 
+    @Transactional(noRollbackFor = UnauthorizedException.class)
     public LoginResult loginWithPassword(String identifier, String password, String userAgent, String ipAddress) {
         if (identifier == null || identifier.isBlank() || password == null || password.isBlank()) {
             throw new BadRequestException("identifier and password are required");
@@ -118,6 +120,7 @@ public class AuthService {
         );
     }
 
+    @Transactional(noRollbackFor = UnauthorizedException.class)
     public LoginResult refresh(String refreshToken) {
         AuthSessionService.RotatedSession rotated = authSessionService.rotateRefreshToken(refreshToken);
         AppUser user = rotated.user();
@@ -150,10 +153,12 @@ public class AuthService {
         );
     }
 
+    @Transactional
     public void logout(UUID sessionId) {
         authSessionService.revokeSession(sessionId, "LOGOUT");
     }
 
+    @Transactional
     public void changePassword(AuthenticatedUser principal, String currentPassword, String newPassword) {
         if (principal == null || principal.userId() == null) {
             throw new UnauthorizedException("Sign in to continue");
@@ -174,10 +179,10 @@ public class AuthService {
         if (passwordEncoder.matches(newPassword, user.getPassword())) {
             throw new BadRequestException("New password must be different from your current password");
         }
-        user.setPassword(passwordEncoder.encode(newPassword));
-        appUserRepository.save(user);
+        appUserRepository.updatePasswordHash(user.getUserId(), passwordEncoder.encode(newPassword));
     }
 
+    @Transactional
     public SessionState updateProfile(AuthenticatedUser principal, String fullName, String email) {
         if (principal == null || principal.userId() == null) {
             throw new UnauthorizedException("Sign in to continue");
@@ -191,12 +196,11 @@ public class AuthService {
         if (normalizedEmail != null && appUserRepository.existsByEmailAndUserIdNot(normalizedEmail, user.getUserId())) {
             throw new BadRequestException("Another user already uses this email address");
         }
-        user.setFullName(fullName.trim());
-        user.setEmail(normalizedEmail);
-        appUserRepository.save(user);
+        appUserRepository.updateOwnProfile(user.getUserId(), fullName.trim(), normalizedEmail);
         return currentSession(principal);
     }
 
+    @Transactional(readOnly = true)
     public SessionState currentSession(AuthenticatedUser principal) {
         if (principal == null || principal.sessionId() == null) {
             throw new UnauthorizedException("Sign in to continue");

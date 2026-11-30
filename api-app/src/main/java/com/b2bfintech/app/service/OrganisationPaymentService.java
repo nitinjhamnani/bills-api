@@ -16,13 +16,19 @@ import com.b2bfintech.common.spi.BillingProvider;
 import com.b2bfintech.wallet.service.WalletService;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * Paytrix settling a bill it holds: pick it up, then mark it paid with the references, or mark it
@@ -32,6 +38,8 @@ import java.util.UUID;
 @Service
 public class OrganisationPaymentService {
 
+    private static final Logger log = LoggerFactory.getLogger(OrganisationPaymentService.class);
+
     private final BillPaymentRepository billPaymentRepository;
     private final BillFetchRepository billFetchRepository;
     private final BillRepository billRepository;
@@ -40,12 +48,15 @@ public class OrganisationPaymentService {
     private final WalletService walletService;
     private final BillingProvider billingProvider;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate txTemplate;
 
+    @Autowired
     public OrganisationPaymentService(
             BillPaymentRepository billPaymentRepository, BillFetchRepository billFetchRepository,
             BillRepository billRepository, BillActivityLogService activityLogService,
             MakerCheckerPolicy makerCheckerPolicy, WalletService walletService,
-            BillingProvider billingProvider, ObjectMapper objectMapper) {
+            BillingProvider billingProvider, ObjectMapper objectMapper,
+            PlatformTransactionManager transactionManager) {
         this.billPaymentRepository = billPaymentRepository;
         this.billFetchRepository = billFetchRepository;
         this.billRepository = billRepository;
@@ -54,17 +65,26 @@ public class OrganisationPaymentService {
         this.walletService = walletService;
         this.billingProvider = billingProvider;
         this.objectMapper = objectMapper;
+        this.txTemplate = transactionManager == null ? null : new TransactionTemplate(transactionManager);
+    }
+
+    public OrganisationPaymentService(
+            BillPaymentRepository billPaymentRepository, BillFetchRepository billFetchRepository,
+            BillRepository billRepository, BillActivityLogService activityLogService,
+            MakerCheckerPolicy makerCheckerPolicy, WalletService walletService,
+            BillingProvider billingProvider, ObjectMapper objectMapper) {
+        this(billPaymentRepository, billFetchRepository, billRepository, activityLogService,
+                makerCheckerPolicy, walletService, billingProvider, objectMapper, null);
     }
 
     @Transactional
     public BillPayment pickUp(UUID id, String actor) {
         BillPayment payment = getOrThrow(id);
         refuseAssigned(payment);
-        if (payment.getOrgStatus() != BillPayment.OrgStatus.PENDING) {
+        if (billPaymentRepository.markOrgPickedUp(id) == 0) {
             throw new BadRequestException("Bill payment is not pending pick-up");
         }
         payment.setBillAssignedToStatus(BillPayment.AssignedStatus.IN_PROGRESS);
-        payment = billPaymentRepository.save(payment);
         activityLogService.log(payment.getBillId(), payment.getId(), BillPaymentLog.EventType.ORG_PICKED_UP,
                 "Picked up by " + actor, actor);
         return payment;
@@ -101,43 +121,49 @@ public class OrganisationPaymentService {
     }
 
     /**
-     * Pays a Paytrix-held bill through the biller. A pending bill is picked up first. The provider
-     * is called only after this person is allowed to settle it, and the bill stays unpaid when the
-     * provider does not accept the payment.
+     * Pays a Paytrix-held bill through the biller. A pending bill is picked up first in a short DB
+     * transaction; provider HTTPS calls execute strictly outside any DB transaction; and settlement
+     * persistence runs in a second short DB transaction.
      */
-    @Transactional
     public BillPayment payWithBbps(UUID id, AuthenticatedUser actor) {
-        BillPayment payment = getOrThrow(id);
-        refuseAssigned(payment);
-        if (payment.getOrgStatus() == BillPayment.OrgStatus.PAID) {
-            return payment;
+        DirectPayPrep prep = inTx(() -> {
+            BillPayment payment = getOrThrow(id);
+            refuseAssigned(payment);
+            if (payment.getOrgStatus() == BillPayment.OrgStatus.PAID) {
+                return new DirectPayPrep(payment, null, null, null, null, true);
+            }
+            makerCheckerPolicy.assertCanDirectPay(actor, payment);
+            Bill bill = billRepository.findById(payment.getBillId()).orElse(null);
+            String mobile = bill == null ? null : bill.getCustomerMobileNumber();
+            if (mobile == null || mobile.isBlank()) {
+                throw new BadRequestException("Enter the mobile number for this bill before it can be paid");
+            }
+            String token = payToken(payment.getBillFetch());
+            if (token == null) {
+                throw new BadRequestException("Fetch this bill again before paying it through BBPS");
+            }
+            BigDecimal amount = payment.getBillFetch() != null && payment.getBillFetch().getBillAmount() != null
+                    ? payment.getBillFetch().getBillAmount()
+                    : payment.getAmount();
+            if (amount == null || amount.signum() <= 0) {
+                throw new BadRequestException("The amount must be greater than zero");
+            }
+            if (payment.getOrgStatus() == BillPayment.OrgStatus.PENDING) {
+                payment = pickUp(id, actor.phoneNumber());
+            }
+            makerCheckerPolicy.assertCanSettleBill(actor, payment);
+            return new DirectPayPrep(payment, bill == null ? null : bill.getCustomerName(), amount, mobile, token, false);
+        });
+        if (prep.alreadyPaid()) {
+            return prep.payment();
         }
-        makerCheckerPolicy.assertCanDirectPay(actor, payment);
-        Bill bill = billRepository.findById(payment.getBillId()).orElse(null);
-        String mobile = bill == null ? null : bill.getCustomerMobileNumber();
-        if (mobile == null || mobile.isBlank()) {
-            throw new BadRequestException("Enter the mobile number for this bill before it can be paid");
-        }
-        String token = payToken(payment.getBillFetch());
-        if (token == null) {
-            throw new BadRequestException("Fetch this bill again before paying it through BBPS");
-        }
-        BigDecimal amount = payment.getBillFetch() != null && payment.getBillFetch().getBillAmount() != null
-                ? payment.getBillFetch().getBillAmount()
-                : payment.getAmount();
-        if (amount == null || amount.signum() <= 0) {
-            throw new BadRequestException("The amount must be greater than zero");
-        }
-        assertWalletCovers(amount);
-        if (payment.getOrgStatus() == BillPayment.OrgStatus.PENDING) {
-            payment = pickUp(id, actor.phoneNumber());
-        }
-        makerCheckerPolicy.assertCanSettleBill(actor, payment);
+
+        assertWalletCovers(prep.amount());
 
         BillingProvider.SettlementResult result;
         try {
             result = billingProvider.settleFetchedBill(new BillingProvider.FetchedBillSettlement(
-                    amount, mobile, bill.getCustomerName(), token));
+                    prep.amount(), prep.mobile(), prep.customerName(), prep.token()));
         } catch (BillFetchFailedException ex) {
             throw new BadRequestException(ex.getMessage());
         }
@@ -146,8 +172,25 @@ public class OrganisationPaymentService {
             throw new BadRequestException(message == null || message.isBlank()
                     ? "Bill provider did not accept the payment" : message);
         }
-        return finishPaid(id, actor, bbpsReference(result.reference(), result.message()), null,
-                providerNote(actor.phoneNumber(), result.message(), result.data()));
+
+        String bbpsRef = bbpsReference(result.reference(), result.message());
+        String note = providerNote(actor.phoneNumber(), result.message(), result.data());
+        try {
+            return inTx(() -> finishPaid(id, actor, bbpsRef, null, note));
+        } catch (RuntimeException ex) {
+            log.error("Provider settled bill payment {} (ref={}) but local persistence failed",
+                    id, bbpsRef, ex);
+            throw ex;
+        }
+    }
+
+    private record DirectPayPrep(
+            BillPayment payment,
+            String customerName,
+            BigDecimal amount,
+            String mobile,
+            String token,
+            boolean alreadyPaid) {
     }
 
     private BillPayment finishPaid(
@@ -158,15 +201,22 @@ public class OrganisationPaymentService {
             throw new BadRequestException("Bill payment must be picked up before it can be marked paid");
         }
         makerCheckerPolicy.assertCanSettleBill(actor, payment);
-        payment.setBillPaidOn(Instant.now());
-        payment.setBbpsExternalReference(clip(blankToNull(bbpsTransactionId), 120));
-        payment.setTransactionReferenceNumber(blankToNull(externalTransactionId));
-        payment = billPaymentRepository.save(payment);
+        Instant now = Instant.now();
+        String bbpsRef = clip(blankToNull(bbpsTransactionId), 120);
+        String txnRef = blankToNull(externalTransactionId);
+        if (billPaymentRepository.markOrgPaid(id, now, bbpsRef, txnRef) == 0) {
+            throw new BadRequestException("Bill payment must be picked up before it can be marked paid");
+        }
+        payment.setBillPaidOn(now);
+        payment.setBbpsExternalReference(bbpsRef);
+        payment.setTransactionReferenceNumber(txnRef);
 
         BillFetch fetch = payment.getBillFetch();
-        fetch.setBillStatus(BillFetch.BillStatus.PAID);
-        fetch.setBillPaymentStatus(BillFetch.PaymentStatus.PAID);
-        billFetchRepository.save(fetch);
+        if (fetch != null) {
+            billFetchRepository.markSettledPaid(fetch.getBillFetchId());
+            fetch.setBillStatus(BillFetch.BillStatus.PAID);
+            fetch.setBillPaymentStatus(BillFetch.PaymentStatus.PAID);
+        }
 
         activityLogService.log(payment.getBillId(), payment.getId(), BillPaymentLog.EventType.ORG_PAID,
                 clip(activityNote, 255), actor.phoneNumber());
@@ -261,13 +311,19 @@ public class OrganisationPaymentService {
     public BillPayment markFailed(UUID id, String actor, String reason) {
         BillPayment payment = getOrThrow(id);
         refuseAssigned(payment);
-        if (payment.getOrgStatus() != BillPayment.OrgStatus.IN_PROCESS) {
+        if (billPaymentRepository.markOrgFailed(id) == 0) {
             throw new BadRequestException("Bill payment must be picked up before it can be marked failed");
         }
         payment.setBillAssignedToStatus(BillPayment.AssignedStatus.PENDING);
-        payment = billPaymentRepository.save(payment);
         activityLogService.log(payment.getBillId(), payment.getId(), BillPaymentLog.EventType.ORG_MARK_FAILED, reason, actor);
         return payment;
+    }
+
+    private <T> T inTx(Supplier<T> action) {
+        if (txTemplate == null) {
+            return action.get();
+        }
+        return txTemplate.execute(status -> action.get());
     }
 
     private static void refuseAssigned(BillPayment payment) {

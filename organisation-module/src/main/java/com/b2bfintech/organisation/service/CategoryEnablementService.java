@@ -7,10 +7,10 @@ import com.b2bfintech.organisation.entity.OrganisationCategoryConfig;
 import com.b2bfintech.organisation.repository.ClientCategoryConfigRepository;
 import com.b2bfintech.organisation.repository.OrganisationCategoryConfigRepository;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.util.List;
-import java.util.UUID;
 
 /**
  * Two-level category switch. The organisation opts in first. Once it has, every client has that
@@ -29,10 +29,12 @@ public class CategoryEnablementService {
         this.clientRepository = clientRepository;
     }
 
+    @Transactional(readOnly = true)
     public List<OrganisationCategoryConfig> listOrganisation() {
         return organisationRepository.findAll();
     }
 
+    @Transactional
     public OrganisationCategoryConfig setOrganisationEnabled(String categoryId, boolean enabled, String actor) {
         OrganisationCategoryConfig config = organisationRepository.findByCategoryId(categoryId)
                 .orElseGet(OrganisationCategoryConfig::new);
@@ -43,16 +45,19 @@ public class CategoryEnablementService {
         return organisationRepository.save(config);
     }
 
+    @Transactional(readOnly = true)
     public boolean isOrganisationEnabled(String categoryId) {
         return organisationRepository.findByCategoryId(categoryId)
                 .map(OrganisationCategoryConfig::isEnabled)
                 .orElse(true);
     }
 
+    @Transactional(readOnly = true)
     public List<ClientCategoryConfig> listClientRows(String clientId) {
         return clientRepository.findByClientId(clientId);
     }
 
+    @Transactional
     public ClientCategoryConfig setClientEnabled(Client client, String categoryId, boolean enabled, String actor) {
         if (!isOrganisationEnabled(categoryId)) {
             throw new BadRequestException("Category '" + categoryId + "' is not enabled for this organisation");
@@ -67,6 +72,7 @@ public class CategoryEnablementService {
         return clientRepository.save(config);
     }
 
+    @Transactional(readOnly = true)
     public void assertEnabled(String clientId, String categoryId) {
         if (!isOrganisationEnabled(categoryId)) {
             throw new BadRequestException("Category '" + categoryId + "' is not enabled for this organisation");

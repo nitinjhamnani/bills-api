@@ -160,7 +160,7 @@ public class CashbackReportService {
 
     private static String creditDetail(Credit credit) {
         String who = credit.operatorName() == null || credit.operatorName().isBlank()
-                ? "Cashback earned" : credit.operatorName();
+                ? "Rewards earned" : credit.operatorName();
         return who + " · Bill ₹" + money(credit.billAmount()).toPlainString()
                 + " · " + percent(credit.cashbackPercent());
     }

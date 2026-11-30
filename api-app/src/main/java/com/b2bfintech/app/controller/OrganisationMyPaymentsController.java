@@ -88,11 +88,13 @@ public class OrganisationMyPaymentsController {
 
     @GetMapping
     public List<BillPaymentTableDto> list(@AuthenticationPrincipal AuthenticatedUser principal) {
-        return billPaymentRepository.findAllTableRowsNewestFirst().stream()
+        var rows = billPaymentRepository.findAllTableRowsNewestFirst();
+        var ctx = makerCheckerPolicy.prepareBatchContext(rows);
+        return rows.stream()
                 .map(row -> BillPaymentTableDto.from(
                         row,
-                        makerCheckerPolicy.awaitingChecker(row),
-                        makerCheckerPolicy.canSettleBill(principal, row)))
+                        ctx.awaitingChecker(row),
+                        ctx.canSettleBill(principal, row)))
                 .toList();
     }
 
@@ -165,12 +167,50 @@ public class OrganisationMyPaymentsController {
     public ResponseEntity<byte[]> exportExcel(@RequestParam List<java.util.UUID> ids,
                                                @AuthenticationPrincipal AuthenticatedUser principal) throws IOException {
         Function<String, String> names = categoryLabels.lookup();
-        List<BillPayment> payments = ids.stream().map(this::getOrThrow).toList();
+        java.util.LinkedHashSet<UUID> uniqueIds = new java.util.LinkedHashSet<>(ids);
+        java.util.Map<UUID, BillPayment> byId = billPaymentRepository.findAllById(uniqueIds).stream()
+                .collect(Collectors.toMap(BillPayment::getId, Function.identity(), (left, right) -> left));
+        List<BillPayment> payments = new ArrayList<>(ids.size());
+        for (UUID id : ids) {
+            BillPayment p = byId.get(id);
+            if (p == null) {
+                throw new ResourceNotFoundException("Bill payment not found");
+            }
+            payments.add(p);
+        }
         if (payments.stream().anyMatch(payment -> payment.getAssignedVendorClientId() != null)) {
             throw new com.b2bfintech.common.exception.BadRequestException(
                     "Only bills Paytrix is paying can be exported. Verify a vendor payment on this page instead.");
         }
-        List<BillDtos.BillPaymentDto> rows = payments.stream().map(p -> toDto(p, names, principal)).toList();
+        java.util.Set<String> billIds = payments.stream()
+                .map(BillPayment::getBillId)
+                .filter(java.util.Objects::nonNull)
+                .collect(Collectors.toSet());
+        java.util.Map<String, Bill> billsById = billIds.isEmpty()
+                ? java.util.Map.of()
+                : billRepository.findAllById(billIds).stream()
+                        .collect(Collectors.toMap(Bill::getId, Function.identity(), (left, right) -> left));
+        java.util.Set<String> branchIds = billsById.values().stream()
+                .map(Bill::getBranchId)
+                .filter(bid -> bid != null && !bid.isBlank())
+                .collect(Collectors.toSet());
+        Function<String, String> branchLookup = branchIds.isEmpty()
+                ? bid -> null
+                : branchRepository.findAllById(branchIds).stream()
+                        .collect(Collectors.toMap(Branch::getId, Branch::getName, (left, right) -> left))::get;
+        List<BillDtos.BillPaymentDto> rows = payments.stream()
+                .map(p -> {
+                    Bill bill = billsById.get(p.getBillId());
+                    if (bill == null) {
+                        throw new ResourceNotFoundException("Bill not found");
+                    }
+                    return BillDtos.BillPaymentDto.from(
+                            p, bill, names,
+                            makerCheckerPolicy.awaitingChecker(p),
+                            makerCheckerPolicy.canSettleBill(principal, p),
+                            null, null, null, branchLookup);
+                })
+                .toList();
         byte[] xlsx = buildExportWorkbook(rows);
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"bill-payments.xlsx\"")
@@ -321,14 +361,17 @@ public class OrganisationMyPaymentsController {
                 }
             }
         }
+        String branchId = bill.getBranchId();
+        String branchName = (branchId == null || branchId.isBlank())
+                ? null
+                : branchRepository.findById(branchId).map(Branch::getName).orElse(null);
         return BillDtos.BillPaymentDto.from(
                 payment, bill, names,
                 makerCheckerPolicy.awaitingChecker(payment),
                 makerCheckerPolicy.canSettleBill(principal, payment),
                 id -> clientService.find(id).map(client -> client.getClientName()).orElse(null),
                 percent, commissionAmount,
-                branchRepository.findAll().stream()
-                        .collect(Collectors.toMap(Branch::getId, Branch::getName, (left, right) -> left))::get);
+                id -> branchId != null && branchId.equals(id) ? branchName : null);
     }
 
     public record AssignBillsRequest(List<java.util.UUID> billPaymentIds, String vendorId) {

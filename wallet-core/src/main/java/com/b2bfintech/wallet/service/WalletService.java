@@ -54,14 +54,30 @@ public class WalletService {
                 });
     }
 
+    private WalletAccount lockOrCreateAccount(String clientId) {
+        return walletAccountRepository.findForUpdate(clientId)
+                .orElseGet(() -> {
+                    ensureAccount(clientId, WalletAccount.WalletType.WALLET);
+                    return walletAccountRepository.findForUpdate(clientId).orElseThrow();
+                });
+    }
+
     private static void requireActive(WalletAccount account) {
         if (!account.isActive()) {
             throw new BadRequestException("This wallet is not active");
         }
     }
 
+    @Transactional(readOnly = true)
+    public java.util.Optional<WalletAccount> findAccount(String clientId) {
+        return walletAccountRepository.findByWalletUserId(clientId);
+    }
+
+    @Transactional(readOnly = true)
     public BigDecimal getBalance(String clientId, WalletAccount.WalletType walletType) {
-        return ensureAccount(clientId, walletType).getBalance();
+        return walletAccountRepository.findByWalletUserId(clientId)
+                .map(WalletAccount::getBalance)
+                .orElse(BigDecimal.ZERO);
     }
 
     /** @throws BadRequestException if the wallet's available balance can't cover {@code amount}. */
@@ -72,8 +88,7 @@ public class WalletService {
 
     @Transactional
     public LedgerEntry debit(String clientId, BigDecimal amount, String category, String createdBy, String description) {
-        ensureAccount(clientId, WalletAccount.WalletType.WALLET);
-        WalletAccount account = walletAccountRepository.findForUpdate(clientId).orElseThrow();
+        WalletAccount account = lockOrCreateAccount(clientId);
         requireActive(account);
         if (account.getBalance().compareTo(amount) < 0) {
             throw new BadRequestException("Insufficient wallet balance: available " +
@@ -91,8 +106,7 @@ public class WalletService {
 
     @Transactional
     public LedgerEntry credit(String clientId, BigDecimal amount, String category, String createdBy, String description) {
-        ensureAccount(clientId, WalletAccount.WalletType.WALLET);
-        WalletAccount account = walletAccountRepository.findForUpdate(clientId).orElseThrow();
+        WalletAccount account = lockOrCreateAccount(clientId);
         requireActive(account);
         account.setBalance(account.getBalance().add(amount));
         walletAccountRepository.save(account);

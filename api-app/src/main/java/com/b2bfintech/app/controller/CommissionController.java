@@ -160,6 +160,7 @@ public class CommissionController {
 
     @PutMapping("/{id}")
     @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
+    @org.springframework.transaction.annotation.Transactional
     public CommissionDto update(@PathVariable UUID id, @Valid @RequestBody UpdateRequest request,
                                 @AuthenticationPrincipal AuthenticatedUser principal) {
         Commission current = commissionService.get(id);
@@ -173,12 +174,14 @@ public class CommissionController {
 
     @PostMapping("/{id}/approve")
     @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
+    @org.springframework.transaction.annotation.Transactional
     public CommissionDto approve(@PathVariable UUID id, @AuthenticationPrincipal AuthenticatedUser principal) {
         return toDtos(List.of(commissionService.approve(id, actor(principal)))).get(0);
     }
 
     @PatchMapping("/{id}/active")
     @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
+    @org.springframework.transaction.annotation.Transactional
     public CommissionDto setActive(@PathVariable UUID id, @Valid @RequestBody ActiveRequest request,
                                    @AuthenticationPrincipal AuthenticatedUser principal) {
         if (!request.active()) {
@@ -189,6 +192,7 @@ public class CommissionController {
 
     @DeleteMapping("/{id}")
     @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
+    @org.springframework.transaction.annotation.Transactional
     public void delete(@PathVariable UUID id, @AuthenticationPrincipal AuthenticatedUser principal) {
         billGuard.assertClear(commissionService.get(id));
         commissionService.delete(id, actor(principal));

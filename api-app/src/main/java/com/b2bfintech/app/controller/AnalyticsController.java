@@ -49,7 +49,7 @@ public class AnalyticsController {
     @PreAuthorize("hasAnyRole('ORGANISATION_ADMIN','MAKER','CHECKER','VIEWER')")
     public OrganisationAnalyticsDto organisationAnalytics() {
         return new OrganisationAnalyticsDto(
-                clientRepository.findAll().size(),
+                clientRepository.countAll(),
                 billPaymentRepository.countByOrgStatus(BillPayment.OrgStatus.PENDING),
                 billPaymentRepository.countByOrgStatus(BillPayment.OrgStatus.IN_PROCESS),
                 billPaymentRepository.countByOrgStatus(BillPayment.OrgStatus.PAID),

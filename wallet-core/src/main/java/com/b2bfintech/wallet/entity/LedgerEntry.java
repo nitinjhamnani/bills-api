@@ -90,7 +90,7 @@ public class LedgerEntry {
             return entryType == EntryType.DEBIT ? "Convenience fee" : "Fee refund";
         }
         if (CASHBACK.equals(category)) {
-            return entryType == EntryType.CREDIT ? "Cashback added to the bill wallet" : "Cashback reversal";
+            return entryType == EntryType.CREDIT ? "Rewards added to the bill wallet" : "Rewards reversal";
         }
         return entryType == EntryType.DEBIT ? label + " bill payment" : label + " refund";
     }

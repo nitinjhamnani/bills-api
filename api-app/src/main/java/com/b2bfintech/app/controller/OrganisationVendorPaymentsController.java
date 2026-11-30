@@ -54,7 +54,7 @@ public class OrganisationVendorPaymentsController {
             @RequestParam(required = false) String vendorClientId,
             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate periodStart,
             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate periodEnd) {
-        return payable(vendorClientId, periodStart, periodEnd).stream().map(this::toDto).toList();
+        return toDtos(payable(vendorClientId, periodStart, periodEnd));
     }
 
     /** Spreadsheet of the bills Paytrix still has to pay the vendor for in the selected period. */
@@ -96,12 +96,25 @@ public class OrganisationVendorPaymentsController {
                 request.billPaymentIds(), request.reference(), request.mode(), principal);
     }
 
-    private BillDtos.BillPaymentDto toDto(BillPayment payment) {
-        Bill bill = billRepository.findById(payment.getBillId())
-                .orElseThrow(() -> new ResourceNotFoundException("Bill not found"));
-        String vendorName = payment.isWithVendor() ? payment.getBillAssignedToName() : null;
-        return BillDtos.BillPaymentDto.from(
-                payment, bill, categoryLabels.lookup(), false, false, id -> vendorName);
+    private List<BillDtos.BillPaymentDto> toDtos(List<BillPayment> payments) {
+        if (payments.isEmpty()) {
+            return List.of();
+        }
+        Function<String, String> names = categoryLabels.lookup();
+        Map<String, Bill> billsById = billRepository.findAllById(
+                        payments.stream().map(BillPayment::getBillId).collect(Collectors.toSet()))
+                .stream()
+                .collect(Collectors.toMap(Bill::getId, Function.identity(), (left, right) -> left));
+        return payments.stream()
+                .map(payment -> {
+                    Bill bill = billsById.get(payment.getBillId());
+                    if (bill == null) {
+                        throw new ResourceNotFoundException("Bill not found");
+                    }
+                    String vendorName = payment.isWithVendor() ? payment.getBillAssignedToName() : null;
+                    return BillDtos.BillPaymentDto.from(payment, bill, names, false, false, id -> vendorName);
+                })
+                .toList();
     }
 
     public record RecordPaymentRequest(

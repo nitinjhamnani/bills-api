@@ -62,11 +62,18 @@ public class ClientStaffController {
         ClientScopeGuard.assertCanAccess(principal, clientId);
         Client client = clientService.getById(clientId);
         boolean corporate = client.getClientType() == Client.ClientType.CORPORATE;
-        return tenantUserService.listForClient(clientId).stream()
-                .map(user -> ClientUserDto.from(
-                        user,
-                        branchService.screenRole(user),
-                        corporate ? branchService.branchesForUser(clientId, user.getUserId()) : List.of()))
+        List<AppUser> users = tenantUserService.listForClient(clientId);
+        java.util.Map<String, List<Branch>> branchesByUser = corporate
+                ? branchService.branchesByUser(clientId, users.stream().map(AppUser::getUserId).toList())
+                : java.util.Map.of();
+        return users.stream()
+                .map(user -> {
+                    List<Branch> assigned = branchesByUser.getOrDefault(user.getUserId(), List.of());
+                    return ClientUserDto.from(
+                            user,
+                            branchService.screenRole(user, !assigned.isEmpty()),
+                            assigned);
+                })
                 .toList();
     }
 
@@ -106,6 +113,7 @@ public class ClientStaffController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
+    @org.springframework.transaction.annotation.Transactional
     public ClientUserDto add(
             @PathVariable String clientId,
             @Valid @RequestBody AddClientUserRequest request,
@@ -119,16 +127,10 @@ public class ClientStaffController {
             throw new BadRequestException("role must be one of " + allowedRoles);
         }
         String rawEmail = (request.email() == null || request.email().isBlank()) ? null : request.email().trim();
-        AppUser user = provisioningService.createClientUser(
-                request.phoneNumber(), request.fullName(), request.role(), client, rawEmail, request.password());
-        List<Branch> assigned = List.of();
-        if (client.getClientType() == Client.ClientType.CORPORATE
-                && request.branchId() != null
-                && !request.branchId().isBlank()) {
-            branchService.assignUser(clientId, request.branchId().trim(), user.getUserId());
-            assigned = branchService.branchesForUser(clientId, user.getUserId());
-        }
-        return ClientUserDto.from(user, branchService.screenRole(user), assigned);
+        var provisioned = provisioningService.createClientUserWithBranches(
+                request.phoneNumber(), request.fullName(), request.role(), client, rawEmail, request.password(),
+                request.branchId());
+        return ClientUserDto.from(provisioned.user(), provisioned.screenRole(), provisioned.branches());
     }
 
     @PutMapping("/{userId}/branches")

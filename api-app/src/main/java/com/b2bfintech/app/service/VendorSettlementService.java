@@ -18,8 +18,11 @@ import com.b2bfintech.wallet.service.WalletService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -31,9 +34,11 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -56,13 +61,16 @@ public class VendorSettlementService {
     private final ObjectMapper objectMapper;
     private final WalletService walletService;
     private final VendorDetailsRepository vendorDetailsRepository;
+    private final TransactionTemplate txTemplate;
 
+    @Autowired
     public VendorSettlementService(
             BillPaymentRepository billPaymentRepository, BillFetchRepository billFetchRepository,
             BillRepository billRepository, BillFetchResolutionService fetchResolutionService,
             BillActivityLogService activityLogService, VendorPaymentRepository vendorPaymentRepository,
             CommissionAssignmentService commissionAssignmentService, ObjectMapper objectMapper,
-            WalletService walletService, VendorDetailsRepository vendorDetailsRepository) {
+            WalletService walletService, VendorDetailsRepository vendorDetailsRepository,
+            PlatformTransactionManager transactionManager) {
         this.billPaymentRepository = billPaymentRepository;
         this.billFetchRepository = billFetchRepository;
         this.billRepository = billRepository;
@@ -73,36 +81,36 @@ public class VendorSettlementService {
         this.objectMapper = objectMapper;
         this.walletService = walletService;
         this.vendorDetailsRepository = vendorDetailsRepository;
+        this.txTemplate = transactionManager == null ? null : new TransactionTemplate(transactionManager);
     }
 
+    public VendorSettlementService(
+            BillPaymentRepository billPaymentRepository, BillFetchRepository billFetchRepository,
+            BillRepository billRepository, BillFetchResolutionService fetchResolutionService,
+            BillActivityLogService activityLogService, VendorPaymentRepository vendorPaymentRepository,
+            CommissionAssignmentService commissionAssignmentService, ObjectMapper objectMapper,
+            WalletService walletService, VendorDetailsRepository vendorDetailsRepository) {
+        this(billPaymentRepository, billFetchRepository, billRepository, fetchResolutionService,
+                activityLogService, vendorPaymentRepository, commissionAssignmentService, objectMapper,
+                walletService, vendorDetailsRepository, null);
+    }
+
+    @Transactional(readOnly = true)
     public List<BillPayment> awaitingVerification() {
-        return billPaymentRepository.findAllNewestFirst().stream()
-                .filter(p -> p.getBillPaidOn() != null && !p.isVerified())
-                .sorted(Comparator.comparing(BillPayment::getBillPaidOn, Comparator.nullsLast(Comparator.naturalOrder())))
-                .toList();
+        return billPaymentRepository.findAwaitingVerification();
     }
 
     /** Verified vendor bills that Paytrix has not paid the vendor for yet. */
+    @Transactional(readOnly = true)
     public List<BillPayment> awaitingReimbursement() {
-        Set<UUID> unpaid = vendorPaymentRepository.findByPaymentStatus(VendorPayment.PaymentStatus.PENDING).stream()
-                .map(VendorPayment::getBillPaymentId)
-                .collect(Collectors.toSet());
-        return billPaymentRepository.findByVendorStageOrderByBbpsVerifiedAtAsc(BillPayment.VendorStage.VERIFIED).stream()
-                .filter(payment -> unpaid.contains(payment.getId()))
-                .toList();
+        return vendorPaymentRepository.findAwaitingReimbursementPayments();
     }
 
     /** Unpaid verified bills whose verification date falls in the period. Vendor is optional. */
+    @Transactional(readOnly = true)
     public List<BillPayment> awaitingReimbursement(String vendorClientId, LocalDate periodStart, LocalDate periodEnd) {
         Instant[] window = period(periodStart, periodEnd);
-        return awaitingReimbursement().stream()
-                .filter(payment -> vendorClientId == null || vendorClientId.isBlank()
-                        || vendorClientId.equals(payment.getAssignedVendorClientId()))
-                .filter(payment -> {
-                    Instant verifiedOn = payment.getVerifiedOn();
-                    return verifiedOn != null && !verifiedOn.isBefore(window[0]) && verifiedOn.isBefore(window[1]);
-                })
-                .toList();
+        return vendorPaymentRepository.findAwaitingReimbursementPayments(vendorClientId, window[0], window[1]);
     }
 
     /** The checker's decision. It does not depend on a BBPS check having been run. */
@@ -127,35 +135,41 @@ public class VendorSettlementService {
         return completeVerification(payment, bill, actor, note);
     }
 
-    /** Checks live biller status via BBPS and verifies the bill only if Rs.0 is pending. */
-    @Transactional
+    /**
+     * Checks live biller status via BBPS outside any DB transaction, and verifies the bill inside a
+     * short {@link TransactionTemplate} boundary only if Rs.0 is pending.
+     */
     public VerifyOutcome verifyViaBbpsOne(UUID paymentId, AuthenticatedUser actor) {
         BbpsCheck check = bbpsCheck(paymentId, actor);
         if (!check.zeroPending()) {
             return new VerifyOutcome(paymentId, false, check.summary());
         }
-        BillPayment payment = awaitingCheck(paymentId);
-        Bill bill = billRepository.findById(payment.getBillId())
-                .orElseThrow(() -> new ResourceNotFoundException("Bill not found"));
-        String note = "Verified via BBPS API by " + actor.displayName()
-                + " (the biller reports this period is already paid).";
-        return completeVerification(payment, bill, actor, note);
+        return inTx(() -> {
+            BillPayment payment = awaitingCheck(paymentId);
+            Bill bill = billRepository.findById(payment.getBillId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Bill not found"));
+            String note = "Verified via BBPS API by " + actor.displayName()
+                    + " (the biller reports this period is already paid).";
+            return completeVerification(payment, bill, actor, note);
+        });
     }
 
     private VerifyOutcome completeVerification(
             BillPayment payment, Bill bill, AuthenticatedUser actor, String note) {
         Instant now = Instant.now();
+        if (billPaymentRepository.markVerified(payment.getId(), now, actor.userId(), actor.displayName()) == 0) {
+            throw new BadRequestException("This bill is not waiting for verification");
+        }
         payment.setVerified(true);
         payment.setVerifiedOn(now);
         payment.setVerifiedById(actor.userId());
         payment.setVerifiedBy(actor.displayName());
-        billPaymentRepository.save(payment);
 
         BillFetch fetch = payment.getBillFetch();
         if (fetch != null) {
+            billFetchRepository.markSettledPaid(fetch.getBillFetchId());
             fetch.setBillStatus(BillFetch.BillStatus.PAID);
             fetch.setBillPaymentStatus(BillFetch.PaymentStatus.PAID);
-            billFetchRepository.save(fetch);
         }
 
         if (payment.isWithVendor() && vendorPaymentRepository.findByBillPaymentId(payment.getId()).isEmpty()) {
@@ -172,7 +186,7 @@ public class VendorSettlementService {
         return new VerifyOutcome(payment.getId(), true, note);
     }
 
-    /** Fetches the bill from the provider so the checker can see whether anything is still due. Nothing is saved. */
+    /** Fetches the bill from the provider outside any DB transaction, then logs the check result. */
     public BbpsCheck bbpsCheck(UUID paymentId, AuthenticatedUser actor) {
         BillPayment payment = awaitingCheck(paymentId);
         Bill bill = billRepository.findById(payment.getBillId())
@@ -188,10 +202,23 @@ public class VendorSettlementService {
                 : cleared ? "The biller reports this period is already paid."
                 : check.amount() != null ? "The provider still shows Rs." + check.amount().toPlainString() + " pending."
                 : "The provider response had no amount.";
-        activityLogService.log(payment.getBillId(), payment.getId(),
-                cleared ? BillPaymentLog.EventType.BBPS_VERIFIED : BillPaymentLog.EventType.BBPS_STILL_DUE,
-                "BBPS check: " + clip(summary), actor.phoneNumber());
+        String billId = payment.getBillId();
+        UUID id = payment.getId();
+        BillPaymentLog.EventType eventType = cleared ? BillPaymentLog.EventType.BBPS_VERIFIED : BillPaymentLog.EventType.BBPS_STILL_DUE;
+        String logMsg = "BBPS check: " + clip(summary);
+        String actorPhone = actor.phoneNumber();
+        inTx(() -> {
+            activityLogService.log(billId, id, eventType, logMsg, actorPhone);
+            return null;
+        });
         return new BbpsCheck(payment.getId(), check.httpStatus(), check.amount(), cleared, summary, redact(check.body()));
+    }
+
+    private <T> T inTx(Supplier<T> action) {
+        if (txTemplate == null) {
+            return action.get();
+        }
+        return txTemplate.execute(status -> action.get());
     }
 
     private BillPayment awaitingCheck(UUID paymentId) {
@@ -243,23 +270,43 @@ public class VendorSettlementService {
         if (paymentIds == null || paymentIds.isEmpty()) {
             throw new BadRequestException("Choose at least one bill");
         }
-        Instant now = Instant.now();
-        BigDecimal total = BigDecimal.ZERO;
-        for (UUID paymentId : new LinkedHashSet<>(paymentIds)) {
-            BillPayment payment = billPaymentRepository.findById(paymentId)
-                    .orElseThrow(() -> new ResourceNotFoundException("Bill payment not found"));
-            VendorPayment owed = vendorPaymentRepository.findByBillPaymentId(paymentId).orElse(null);
+        LinkedHashSet<UUID> uniqueIds = new LinkedHashSet<>(paymentIds);
+        Map<UUID, BillPayment> paymentsById = billPaymentRepository.findAllById(uniqueIds).stream()
+                .collect(Collectors.toMap(BillPayment::getId, Function.identity(), (left, right) -> left));
+        Map<UUID, VendorPayment> owedByPaymentId = vendorPaymentRepository.findByBillPaymentIdIn(uniqueIds).stream()
+                .collect(Collectors.toMap(VendorPayment::getBillPaymentId, Function.identity(), (left, right) -> left));
+        List<BillPayment> orderedPayments = new ArrayList<>();
+        List<VendorPayment> orderedOwed = new ArrayList<>();
+        List<UUID> owedIds = new ArrayList<>();
+        for (UUID paymentId : uniqueIds) {
+            BillPayment payment = paymentsById.get(paymentId);
+            if (payment == null) {
+                throw new ResourceNotFoundException("Bill payment not found");
+            }
+            VendorPayment owed = owedByPaymentId.get(paymentId);
             if (owed == null || owed.getPaymentStatus() != VendorPayment.PaymentStatus.PENDING
                     || !vendorClientId.equals(payment.getAssignedVendorClientId())) {
                 throw new BadRequestException("Only verified, unpaid bills for this vendor can be paid");
             }
+            orderedPayments.add(payment);
+            orderedOwed.add(owed);
+            owedIds.add(owed.getId());
+        }
+        Instant now = Instant.now();
+        VendorPayment.PaymentMadeBy madeBy = madeBy(actor);
+        if (vendorPaymentRepository.markReimbursedByIds(owedIds, paymentMode, now, madeBy, actor.userId(), trimmed) != owedIds.size()) {
+            throw new BadRequestException("Only verified, unpaid bills for this vendor can be paid");
+        }
+        BigDecimal total = BigDecimal.ZERO;
+        for (int i = 0; i < orderedPayments.size(); i++) {
+            BillPayment payment = orderedPayments.get(i);
+            VendorPayment owed = orderedOwed.get(i);
             owed.setPaymentStatus(VendorPayment.PaymentStatus.PAID);
             owed.setPaymentMode(paymentMode);
             owed.setPaymentMadeOn(now);
-            owed.setPaymentMadeBy(madeBy(actor));
+            owed.setPaymentMadeBy(madeBy);
             owed.setPaymentMadeById(actor.userId());
             owed.setPaymentReferenceId(trimmed);
-            vendorPaymentRepository.save(owed);
             walletService.recordVendorTransaction(
                     vendorClientId, VendorTransaction.Category.BILL_PAID, owed.getBillAmount(), actor.userId());
             activityLogService.log(payment.getBillId(), payment.getId(), BillPaymentLog.EventType.VENDOR_REIMBURSED,
@@ -268,7 +315,7 @@ public class VendorSettlementService {
             MoneyActionLog.record("reimburse", actor.userId(), payment.getId().toString());
             total = total.add(owed.getBillAmount());
         }
-        return new PayoutResult(total, trimmed, new LinkedHashSet<>(paymentIds).size());
+        return new PayoutResult(total, trimmed, uniqueIds.size());
     }
 
     /** One payment reference can cover verified bills for more than one vendor. */
@@ -277,10 +324,15 @@ public class VendorSettlementService {
         if (paymentIds == null || paymentIds.isEmpty()) {
             throw new BadRequestException("Choose at least one bill");
         }
+        LinkedHashSet<UUID> uniqueIds = new LinkedHashSet<>(paymentIds);
+        Map<UUID, BillPayment> paymentsById = billPaymentRepository.findAllById(uniqueIds).stream()
+                .collect(Collectors.toMap(BillPayment::getId, Function.identity(), (left, right) -> left));
         Map<String, List<UUID>> byVendor = new LinkedHashMap<>();
-        for (UUID paymentId : new LinkedHashSet<>(paymentIds)) {
-            BillPayment payment = billPaymentRepository.findById(paymentId)
-                    .orElseThrow(() -> new ResourceNotFoundException("Bill payment not found"));
+        for (UUID paymentId : uniqueIds) {
+            BillPayment payment = paymentsById.get(paymentId);
+            if (payment == null) {
+                throw new ResourceNotFoundException("Bill payment not found");
+            }
             if (!payment.isWithVendor() || payment.getAssignedVendorClientId() == null) {
                 throw new BadRequestException("Only verified vendor bills can be paid");
             }
@@ -297,17 +349,7 @@ public class VendorSettlementService {
     @Transactional(readOnly = true)
     public List<CommissionBill> commissionBills(String vendorClientId, LocalDate periodStart, LocalDate periodEnd) {
         Instant[] window = period(periodStart, periodEnd);
-        Instant from = window[0];
-        Instant to = window[1];
-        return load(vendorPaymentRepository.findByPaymentStatus(VendorPayment.PaymentStatus.PAID)).stream()
-                .filter(row -> vendorClientId == null || vendorClientId.isBlank()
-                        || vendorClientId.equals(row.payment().getBillAssignedToId()))
-                .filter(row -> !row.vendorPayment().isCommissionReceived())
-                .filter(row -> row.vendorPayment().getCommissionPercent() != null)
-                .filter(row -> {
-                    Instant paidOn = row.vendorPayment().getPaymentMadeOn();
-                    return paidOn != null && !paidOn.isBefore(from) && paidOn.isBefore(to);
-                })
+        return load(vendorPaymentRepository.findOpenCommissionInWindow(vendorClientId, window[0], window[1])).stream()
                 .sorted(Comparator.comparing(row -> row.vendorPayment().getPaymentMadeOn()))
                 .map(row -> new CommissionBill(
                         row.payment().getId(),
@@ -355,23 +397,43 @@ public class VendorSettlementService {
         if (billPaymentIds == null || billPaymentIds.isEmpty()) {
             throw new BadRequestException("Choose at least one bill");
         }
-        Map<UUID, VendorPayment> owedByPayment = vendorPaymentRepository.findByBillPaymentIdIn(new LinkedHashSet<>(billPaymentIds))
+        LinkedHashSet<UUID> uniqueIds = new LinkedHashSet<>(billPaymentIds);
+        Map<UUID, VendorPayment> owedByPayment = vendorPaymentRepository.findByBillPaymentIdIn(uniqueIds)
                 .stream()
                 .collect(Collectors.toMap(VendorPayment::getBillPaymentId, Function.identity(), (left, right) -> left));
+        Map<UUID, BillPayment> paymentsById = billPaymentRepository.findAllById(uniqueIds).stream()
+                .collect(Collectors.toMap(BillPayment::getId, Function.identity(), (left, right) -> left));
+        Set<String> billIds = paymentsById.values().stream()
+                .map(BillPayment::getBillId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<String, Bill> billsById = billIds.isEmpty()
+                ? Map.of()
+                : billRepository.findAllById(billIds).stream()
+                        .collect(Collectors.toMap(Bill::getId, Function.identity(), (left, right) -> left));
         Map<String, List<Owed>> byVendor = new LinkedHashMap<>();
-        for (UUID paymentId : new LinkedHashSet<>(billPaymentIds)) {
+        List<UUID> allOwedIds = new ArrayList<>();
+        for (UUID paymentId : uniqueIds) {
             VendorPayment owed = owedByPayment.get(paymentId);
-            BillPayment payment = billPaymentRepository.findById(paymentId)
-                    .orElseThrow(() -> new ResourceNotFoundException("Bill payment not found"));
+            BillPayment payment = paymentsById.get(paymentId);
+            if (payment == null) {
+                throw new ResourceNotFoundException("Bill payment not found");
+            }
             if (owed == null || owed.getPaymentStatus() != VendorPayment.PaymentStatus.PAID
                     || owed.isCommissionReceived() || owed.getCommissionPercent() == null
                     || !payment.isWithVendor()) {
                 throw new BadRequestException("Only paid bills that still owe commission can be marked received");
             }
-            Bill bill = billRepository.findById(payment.getBillId())
-                    .orElseThrow(() -> new ResourceNotFoundException("Bill not found"));
+            Bill bill = payment.getBillId() == null ? null : billsById.get(payment.getBillId());
+            if (bill == null) {
+                throw new ResourceNotFoundException("Bill not found");
+            }
             byVendor.computeIfAbsent(payment.getBillAssignedToId(), id -> new ArrayList<>())
                     .add(new Owed(owed, payment, bill));
+            allOwedIds.add(owed.getId());
+        }
+        if (vendorPaymentRepository.markCommissionReceivedByIds(allOwedIds, trimmed, commissionMode) != allOwedIds.size()) {
+            throw new BadRequestException("Only paid bills that still owe commission can be marked received");
         }
         BigDecimal totalAmount = BigDecimal.ZERO;
         BigDecimal totalCommission = BigDecimal.ZERO;
@@ -384,7 +446,6 @@ public class VendorSettlementService {
                 vendorPayment.setCommissionStatus(VendorPayment.CommissionStatus.RECEIVED);
                 vendorPayment.setCommissionReferenceId(trimmed);
                 vendorPayment.setCommissionMode(commissionMode);
-                vendorPaymentRepository.save(vendorPayment);
                 activityLogService.log(row.payment().getBillId(), row.payment().getId(), BillPaymentLog.EventType.COMMISSION_CLOSED,
                         "Commission Rs." + vendorPayment.commissionAmount() + " received by " + commissionMode + ", reference " + trimmed,
                         actor.phoneNumber());
@@ -452,6 +513,10 @@ public class VendorSettlementService {
         if (owed.isEmpty()) {
             throw new BadRequestException("No bills paid to this vendor in this period are waiting for commission");
         }
+        List<UUID> owedIds = owed.stream().map(row -> row.vendorPayment().getId()).toList();
+        if (vendorPaymentRepository.markCommissionReceivedByIds(owedIds, trimmed, commissionMode) != owedIds.size()) {
+            throw new BadRequestException("No bills paid to this vendor in this period are waiting for commission");
+        }
         BigDecimal totalAmount = BigDecimal.ZERO;
         BigDecimal totalCommission = BigDecimal.ZERO;
         for (Owed row : owed) {
@@ -460,7 +525,6 @@ public class VendorSettlementService {
             vendorPayment.setCommissionStatus(VendorPayment.CommissionStatus.RECEIVED);
             vendorPayment.setCommissionReferenceId(trimmed);
             vendorPayment.setCommissionMode(commissionMode);
-            vendorPaymentRepository.save(vendorPayment);
             activityLogService.log(row.payment().getBillId(), row.payment().getId(), BillPaymentLog.EventType.COMMISSION_CLOSED,
                     "Commission Rs." + vendorPayment.commissionAmount() + " received by " + commissionMode + ", reference " + trimmed,
                     actor.phoneNumber());
@@ -489,15 +553,9 @@ public class VendorSettlementService {
         Instant from = hasStart ? periodStart.atStartOfDay(PERIOD_ZONE).toInstant() : null;
         Instant to = hasEnd ? periodEnd.plusDays(1).atStartOfDay(PERIOD_ZONE).toInstant() : null;
         Map<String, List<Owed>> payouts = new LinkedHashMap<>();
-        for (Owed row : load(vendorPaymentRepository.findByPaymentStatus(VendorPayment.PaymentStatus.PAID))) {
+        for (Owed row : load(vendorPaymentRepository.findPaidFiltered(vendorClientId, from, to))) {
             String vendorId = row.payment().getBillAssignedToId();
             Instant paidOn = row.vendorPayment().getPaymentMadeOn();
-            if (vendorClientId != null && !vendorClientId.equals(vendorId)) {
-                continue;
-            }
-            if (from != null && (paidOn == null || paidOn.isBefore(from) || !paidOn.isBefore(to))) {
-                continue;
-            }
             payouts.computeIfAbsent(vendorId + "|" + row.vendorPayment().getPaymentReferenceId() + "|" + paidOn,
                     key -> new ArrayList<>()).add(row);
         }
@@ -528,14 +586,7 @@ public class VendorSettlementService {
         }
         Instant from = periodStart.atStartOfDay(PERIOD_ZONE).toInstant();
         Instant to = periodEnd.plusDays(1).atStartOfDay(PERIOD_ZONE).toInstant();
-        return load(vendorPaymentRepository.findByPaymentStatus(VendorPayment.PaymentStatus.PAID)).stream()
-                .filter(row -> vendorClientId.equals(row.payment().getBillAssignedToId()))
-                .filter(row -> !row.vendorPayment().isCommissionReceived())
-                .filter(row -> row.vendorPayment().getCommissionPercent() != null)
-                .filter(row -> {
-                    Instant paidOn = row.vendorPayment().getPaymentMadeOn();
-                    return paidOn != null && !paidOn.isBefore(from) && paidOn.isBefore(to);
-                })
+        return load(vendorPaymentRepository.findOpenCommissionInWindow(vendorClientId, from, to)).stream()
                 .sorted(Comparator.comparing(row -> row.vendorPayment().getPaymentMadeOn()))
                 .toList();
     }
@@ -583,17 +634,30 @@ public class VendorSettlementService {
     }
 
     private List<Owed> load(List<VendorPayment> vendorPayments) {
+        if (vendorPayments == null || vendorPayments.isEmpty()) {
+            return List.of();
+        }
         Map<UUID, BillPayment> payments = billPaymentRepository.findAllById(
-                        vendorPayments.stream().map(VendorPayment::getBillPaymentId).toList()).stream()
-                .collect(Collectors.toMap(BillPayment::getId, Function.identity()));
+                        vendorPayments.stream().map(VendorPayment::getBillPaymentId).collect(Collectors.toSet())).stream()
+                .collect(Collectors.toMap(BillPayment::getId, Function.identity(), (left, right) -> left));
+        Set<String> billIds = payments.values().stream()
+                .map(BillPayment::getBillId)
+                .filter(id -> id != null && !id.isBlank())
+                .collect(Collectors.toSet());
+        Map<String, Bill> bills = billIds.isEmpty()
+                ? Map.of()
+                : billRepository.findAllById(billIds).stream()
+                        .collect(Collectors.toMap(Bill::getId, Function.identity(), (left, right) -> left));
         List<Owed> rows = new ArrayList<>();
         for (VendorPayment vendorPayment : vendorPayments) {
             BillPayment payment = payments.get(vendorPayment.getBillPaymentId());
             if (payment == null) {
                 continue;
             }
-            billRepository.findById(payment.getBillId())
-                    .ifPresent(bill -> rows.add(new Owed(vendorPayment, payment, bill)));
+            Bill bill = payment.getBillId() == null ? null : bills.get(payment.getBillId());
+            if (bill != null) {
+                rows.add(new Owed(vendorPayment, payment, bill));
+            }
         }
         return rows;
     }

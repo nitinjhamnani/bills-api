@@ -48,18 +48,40 @@ public class OrganisationVendorAssignedBillsController {
         if (vendor.getClientType() != Client.ClientType.VENDOR) {
             throw new BadRequestException("Assigned bills are listed for a vendor");
         }
-        return vendorPaymentService.assigned(clientId).stream().map(this::toDto).toList();
-    }
-
-    private BillDtos.BillPaymentDto toDto(BillPayment payment) {
-        Bill bill = billRepository.findById(payment.getBillId())
-                .orElseThrow(() -> new ResourceNotFoundException("Bill not found"));
-        BillDtos.BillPaymentDto dto = BillDtos.BillPaymentDto.from(
-                payment, bill, categoryLabels.lookup(), false, false, id -> payment.getBillAssignedToName(),
-                null, null);
-        return vendorPaymentRepository.findByBillPaymentId(payment.getId())
-                .filter(owed -> owed.getPaymentStatus() == VendorPayment.PaymentStatus.PAID)
-                .map(owed -> dto.withReimbursedAt(owed.getPaymentMadeOn()))
-                .orElse(dto);
+        List<BillPayment> payments = vendorPaymentService.assigned(clientId);
+        if (payments.isEmpty()) {
+            return List.of();
+        }
+        var names = categoryLabels.lookup();
+        var billIds = payments.stream()
+                .map(BillPayment::getBillId)
+                .filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
+        var billsById = billIds.isEmpty()
+                ? java.util.Map.<String, Bill>of()
+                : billRepository.findAllById(billIds).stream()
+                        .collect(java.util.stream.Collectors.toMap(
+                                Bill::getId, java.util.function.Function.identity(), (left, right) -> left));
+        var owedByPaymentId = vendorPaymentRepository.findByBillPaymentIdIn(
+                        payments.stream().map(BillPayment::getId).toList())
+                .stream()
+                .collect(java.util.stream.Collectors.toMap(
+                        VendorPayment::getBillPaymentId, java.util.function.Function.identity(), (left, right) -> left));
+        return payments.stream()
+                .map(payment -> {
+                    Bill bill = billsById.get(payment.getBillId());
+                    if (bill == null) {
+                        throw new ResourceNotFoundException("Bill not found");
+                    }
+                    BillDtos.BillPaymentDto dto = BillDtos.BillPaymentDto.from(
+                            payment, bill, names, false, false, id -> payment.getBillAssignedToName(),
+                            null, null);
+                    VendorPayment owed = owedByPaymentId.get(payment.getId());
+                    if (owed != null && owed.getPaymentStatus() == VendorPayment.PaymentStatus.PAID) {
+                        return dto.withReimbursedAt(owed.getPaymentMadeOn());
+                    }
+                    return dto;
+                })
+                .toList();
     }
 }

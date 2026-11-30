@@ -3,16 +3,20 @@ package com.b2bfintech.app.service;
 import com.b2bfintech.common.exception.BadRequestException;
 import com.b2bfintech.common.security.AuthenticatedUser;
 import com.b2bfintech.organisation.entity.AppUser;
+import com.b2bfintech.organisation.entity.Branch;
 import com.b2bfintech.organisation.entity.Client;
 import com.b2bfintech.organisation.repository.AppUserRepository;
 import com.b2bfintech.organisation.service.TenantUserService;
 import com.b2bfintech.platform.service.AuthSessionService;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
 
 /**
  * Creates and manages users across Platform, Corporates, and Vendors, enforcing BCrypt passwords
@@ -25,24 +29,35 @@ public class TenantUserProvisioningService {
     private final AppUserRepository appUserRepository;
     private final PasswordEncoder passwordEncoder;
     private final AuthSessionService authSessionService;
+    private final ObjectProvider<BranchService> branchServiceProvider;
 
     @Autowired
     public TenantUserProvisioningService(
             TenantUserService tenantUserService,
             AppUserRepository appUserRepository,
             PasswordEncoder passwordEncoder,
-            AuthSessionService authSessionService) {
+            AuthSessionService authSessionService,
+            ObjectProvider<BranchService> branchServiceProvider) {
         this.tenantUserService = tenantUserService;
         this.appUserRepository = appUserRepository;
         this.passwordEncoder = passwordEncoder;
         this.authSessionService = authSessionService;
+        this.branchServiceProvider = branchServiceProvider;
+    }
+
+    public TenantUserProvisioningService(
+            TenantUserService tenantUserService,
+            AppUserRepository appUserRepository,
+            PasswordEncoder passwordEncoder,
+            AuthSessionService authSessionService) {
+        this(tenantUserService, appUserRepository, passwordEncoder, authSessionService, null);
     }
 
     public TenantUserProvisioningService(
             TenantUserService tenantUserService,
             AppUserRepository appUserRepository,
             PasswordEncoder passwordEncoder) {
-        this(tenantUserService, appUserRepository, passwordEncoder, null);
+        this(tenantUserService, appUserRepository, passwordEncoder, null, null);
     }
 
     @Transactional
@@ -52,8 +67,10 @@ public class TenantUserProvisioningService {
         assertPhoneAvailable(phoneNumber);
         String normalizedEmail = normalizeEmail(email);
         assertEmailAvailable(normalizedEmail, null);
-        return recordCreator(tenantUserService.createUser(
-                phoneNumber, fullName, roleName, null, normalizedEmail, passwordHash));
+        Creator creator = resolveCreator();
+        return tenantUserService.createUser(
+                phoneNumber, fullName, roleName, null, normalizedEmail, passwordHash,
+                creator.id(), creator.type());
     }
 
     @Transactional
@@ -63,23 +80,58 @@ public class TenantUserProvisioningService {
         assertPhoneAvailable(phoneNumber);
         String normalizedEmail = normalizeEmail(email);
         assertEmailAvailable(normalizedEmail, null);
-        return recordCreator(tenantUserService.createUser(
-                phoneNumber, fullName, roleName, client, normalizedEmail, passwordHash));
+        Creator creator = resolveCreator();
+        return tenantUserService.createUser(
+                phoneNumber, fullName, roleName, client, normalizedEmail, passwordHash,
+                creator.id(), creator.type());
     }
 
-    private AppUser recordCreator(AppUser user) {
+    /**
+     * Atomically creates a corporate or vendor user and validates/assigns any requested branch in a
+     * single transaction so a branch validation failure rolls back user creation completely.
+     */
+    @Transactional
+    public ProvisionedClientUser createClientUserWithBranches(
+            String phoneNumber,
+            String fullName,
+            String roleName,
+            Client client,
+            String email,
+            String rawPassword,
+            String branchId) {
+        boolean corporate = client.getClientType() == Client.ClientType.CORPORATE;
+        boolean hasBranchId = branchId != null && !branchId.isBlank();
+        if (corporate && "BRANCH_USER".equals(roleName) && !hasBranchId) {
+            throw new BadRequestException("Choose a branch for a branch user");
+        }
+        AppUser user = createClientUser(phoneNumber, fullName, roleName, client, email, rawPassword);
+        BranchService branchService = branchServiceProvider == null ? null : branchServiceProvider.getIfAvailable();
+        List<Branch> assigned = List.of();
+        if (corporate && hasBranchId && branchService != null) {
+            branchService.assignUser(client.getId(), branchId.trim(), user.getUserId());
+            assigned = branchService.branchesForUser(client.getId(), user.getUserId());
+        }
+        String screenRole = branchService != null
+                ? branchService.screenRole(user, !assigned.isEmpty())
+                : roleName;
+        return new ProvisionedClientUser(user, screenRole, assigned);
+    }
+
+    public record ProvisionedClientUser(AppUser user, String screenRole, List<Branch> branches) {
+    }
+
+    private record Creator(String id, String type) {
+    }
+
+    private Creator resolveCreator() {
         Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
         if (authentication == null || !(authentication.getPrincipal() instanceof AuthenticatedUser principal)
                 || principal.userId() == null) {
-            return user;
+            return new Creator(null, null);
         }
         return appUserRepository.findById(principal.userId())
-                .map(creator -> {
-                    user.setCreatedById(creator.getUserId());
-                    user.setCreatedByType(creator.getUserType().name());
-                    return appUserRepository.save(user);
-                })
-                .orElse(user);
+                .map(creator -> new Creator(creator.getUserId(), creator.getUserType().name()))
+                .orElseGet(() -> new Creator(null, null));
     }
 
     @Transactional

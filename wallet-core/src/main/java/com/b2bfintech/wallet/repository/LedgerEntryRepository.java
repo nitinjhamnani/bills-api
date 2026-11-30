@@ -2,6 +2,7 @@ package com.b2bfintech.wallet.repository;
 
 import com.b2bfintech.wallet.entity.LedgerEntry;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -30,4 +31,21 @@ public interface LedgerEntryRepository extends JpaRepository<LedgerEntry, UUID> 
     @Query("select coalesce(sum(case when e.entryType = 'CREDIT' then e.amount else -e.amount end), 0) " +
             "from LedgerEntry e where e.walletAccount.id = :walletAccountId")
     BigDecimal computeBalanceFromLedger(@Param("walletAccountId") UUID walletAccountId);
+
+    interface WalletLedgerSum {
+        UUID getWalletAccountId();
+        BigDecimal getLedgerBalance();
+    }
+
+    @Query("""
+            select e.walletAccount.id as walletAccountId,
+                   coalesce(sum(case when e.entryType = 'CREDIT' then e.amount else -e.amount end), 0) as ledgerBalance
+              from LedgerEntry e
+             group by e.walletAccount.id
+            """)
+    List<WalletLedgerSum> computeAllBalancesFromLedger();
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("delete from LedgerEntry e where e.walletAccount.id in (select w.id from WalletAccount w where w.walletUserId = :corpId)")
+    int deleteByWalletOwnerId(@Param("corpId") String corpId);
 }

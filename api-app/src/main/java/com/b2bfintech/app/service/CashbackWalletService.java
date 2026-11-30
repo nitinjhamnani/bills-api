@@ -9,8 +9,10 @@ import com.b2bfintech.billing.repository.CashbackRedeemRequestRepository;
 import com.b2bfintech.common.exception.BadRequestException;
 import com.b2bfintech.common.exception.ResourceNotFoundException;
 import com.b2bfintech.common.security.AuthenticatedUser;
+import com.b2bfintech.organisation.entity.AppUser;
 import com.b2bfintech.organisation.entity.Client;
 import com.b2bfintech.organisation.repository.AppUserRepository;
+import com.b2bfintech.organisation.repository.CorpDetailsRepository;
 import com.b2bfintech.organisation.service.ClientService;
 import com.b2bfintech.wallet.entity.LedgerEntry;
 import com.b2bfintech.wallet.service.WalletService;
@@ -27,13 +29,14 @@ import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * Every cashback row is an earning. A redeem request holds part of that balance until a Paytrix
+ * Every reward row is an earning. A redeem request holds part of that balance until a Paytrix
  * admin adds it to the corporate bill wallet or records a bank payment made outside the app.
  */
 @Service
@@ -46,17 +49,19 @@ public class CashbackWalletService {
     private final BillPaymentRepository billPayments;
     private final WalletService walletService;
     private final ClientService clients;
+    private final CorpDetailsRepository corpDetailsRepository;
     private final AppUserRepository users;
 
     public CashbackWalletService(
             CashbackPaymentRepository payments, CashbackRedeemRequestRepository redeems,
             BillPaymentRepository billPayments, WalletService walletService,
-            ClientService clients, AppUserRepository users) {
+            ClientService clients, CorpDetailsRepository corpDetailsRepository, AppUserRepository users) {
         this.payments = payments;
         this.redeems = redeems;
         this.billPayments = billPayments;
         this.walletService = walletService;
         this.clients = clients;
+        this.corpDetailsRepository = corpDetailsRepository;
         this.users = users;
     }
 
@@ -67,7 +72,7 @@ public class CashbackWalletService {
         List<CashbackRedeemRequest> activity = redeems.findByCorporateIdAndOwnerTypeOrderByRequestedAtDesc(
                 corporateId, CashbackRedeemRequest.OwnerType.CORPORATE);
         return view(CashbackRedeemRequest.OwnerType.CORPORATE, corporateId, null,
-                corporateName(corporateId, credits), credits, activity);
+                corporateName(corporateId, credits), credits, activity, loadBills(credits));
     }
 
     @Transactional(readOnly = true)
@@ -76,7 +81,7 @@ public class CashbackWalletService {
                 userId, CashbackPayment.PayeeType.AGENT);
         List<CashbackRedeemRequest> activity = redeems.findByAgentUserIdOrderByRequestedAtDesc(userId);
         return view(CashbackRedeemRequest.OwnerType.AGENT, null, userId,
-                agentName(userId, credits), credits, activity);
+                agentName(userId, credits), credits, activity, loadBills(credits));
     }
 
     @Transactional(readOnly = true)
@@ -95,32 +100,61 @@ public class CashbackWalletService {
                 .filter(row -> row.getPayeeType() == CashbackPayment.PayeeType.AGENT && row.getAgentUserId() != null)
                 .forEach(row -> agentIds.add(row.getAgentUserId()));
         activity.stream()
-                .filter(row -> row.getOwnerType() == CashbackRedeemRequest.OwnerType.AGENT)
+                .filter(row -> row.getOwnerType() == CashbackRedeemRequest.OwnerType.AGENT && row.getAgentUserId() != null)
                 .forEach(row -> agentIds.add(row.getAgentUserId()));
+
+        Map<String, String> corporateNames = corporateIds.isEmpty()
+                ? Map.of()
+                : clients.findByIds(corporateIds).stream()
+                        .filter(c -> c.getId() != null && c.getClientName() != null && !c.getClientName().isBlank())
+                        .collect(Collectors.toMap(Client::getId, Client::getClientName, (left, right) -> left));
+        Map<String, String> agentNames = agentIds.isEmpty()
+                ? Map.of()
+                : users.findAllById(agentIds).stream()
+                        .filter(u -> u.getUserId() != null && u.getName() != null && !u.getName().isBlank())
+                        .collect(Collectors.toMap(AppUser::getUserId, AppUser::getName, (left, right) -> left));
+        Map<UUID, BillPayment> bills = loadBills(credits);
+
+        Map<String, List<CashbackPayment>> corporateCredits = credits.stream()
+                .filter(row -> row.getPayeeType() == CashbackPayment.PayeeType.CORPORATE && row.getCorporateId() != null)
+                .collect(Collectors.groupingBy(CashbackPayment::getCorporateId));
+        Map<String, List<CashbackRedeemRequest>> corporateActivity = activity.stream()
+                .filter(row -> row.getOwnerType() == CashbackRedeemRequest.OwnerType.CORPORATE && row.getCorporateId() != null)
+                .collect(Collectors.groupingBy(CashbackRedeemRequest::getCorporateId));
+        Map<String, List<CashbackPayment>> agentCredits = credits.stream()
+                .filter(row -> row.getPayeeType() == CashbackPayment.PayeeType.AGENT && row.getAgentUserId() != null)
+                .collect(Collectors.groupingBy(CashbackPayment::getAgentUserId));
+        Map<String, List<CashbackRedeemRequest>> agentActivity = activity.stream()
+                .filter(row -> row.getOwnerType() == CashbackRedeemRequest.OwnerType.AGENT && row.getAgentUserId() != null)
+                .collect(Collectors.groupingBy(CashbackRedeemRequest::getAgentUserId));
 
         List<WalletView> wallets = new ArrayList<>();
         for (String corporateId : corporateIds) {
+            List<CashbackPayment> ownedCredits = corporateCredits.getOrDefault(corporateId, List.of());
+            List<CashbackRedeemRequest> ownedRequests = corporateActivity.getOrDefault(corporateId, List.of());
+            String name = corporateNames.getOrDefault(
+                    corporateId,
+                    ownedCredits.isEmpty() ? corporateId : ownedCredits.get(0).getPayeeName());
             wallets.add(view(
                     CashbackRedeemRequest.OwnerType.CORPORATE, corporateId, null,
-                    corporateName(corporateId, owned(credits, corporateId, null)),
-                    owned(credits, corporateId, null),
-                    ownedRequests(activity, corporateId, null)));
+                    name, ownedCredits, ownedRequests, bills));
         }
         for (String agentId : agentIds) {
-            List<CashbackPayment> rows = credits.stream()
-                    .filter(row -> row.getPayeeType() == CashbackPayment.PayeeType.AGENT
-                            && agentId.equals(row.getAgentUserId()))
-                    .toList();
+            List<CashbackPayment> rows = agentCredits.getOrDefault(agentId, List.of());
+            List<CashbackRedeemRequest> ownedRequests = agentActivity.getOrDefault(agentId, List.of());
+            String name = agentNames.getOrDefault(
+                    agentId,
+                    rows.isEmpty() ? agentId : rows.get(0).getPayeeName());
             wallets.add(view(
-                    CashbackRedeemRequest.OwnerType.AGENT, null, agentId, agentName(agentId, rows),
-                    rows, activity.stream().filter(row -> agentId.equals(row.getAgentUserId())).toList()));
+                    CashbackRedeemRequest.OwnerType.AGENT, null, agentId,
+                    name, rows, ownedRequests, bills));
         }
         credits.stream()
                 .filter(row -> row.getPayeeType() == CashbackPayment.PayeeType.AGENT && row.getAgentUserId() == null)
                 .collect(Collectors.groupingBy(CashbackPayment::getPayeeName))
                 .entrySet().stream()
                 .sorted(Map.Entry.comparingByKey())
-                .forEach(entry -> wallets.add(unlinked(entry.getKey(), entry.getValue())));
+                .forEach(entry -> wallets.add(unlinked(entry.getKey(), entry.getValue(), bills)));
         wallets.sort(Comparator.comparing(WalletView::ownerType).thenComparing(WalletView::ownerName));
         return wallets;
     }
@@ -137,7 +171,7 @@ public class CashbackWalletService {
     @Transactional
     public WalletView requestAgent(String userId, String amountText) {
         if (userId == null || userId.isBlank()) {
-            throw new BadRequestException("This cashback is not linked to a salesperson");
+            throw new BadRequestException("This reward is not linked to a salesperson");
         }
         CashbackRedeemRequest request = newRequest(
                 CashbackRedeemRequest.OwnerType.AGENT, null, userId,
@@ -149,8 +183,10 @@ public class CashbackWalletService {
     @Transactional
     public WalletView approve(UUID id, String mode, String reference, LocalDate paidOn, AuthenticatedUser actor) {
         CashbackRedeemRequest request = open(id);
+        lockOwner(request.getOwnerType(), request.getCorporateId(), request.getAgentUserId());
+        assertApprovableBalance(request);
         if (request.getRequestType() == CashbackRedeemRequest.RequestType.BANK_SETTLEMENT) {
-            request.setPaymentMode(required(mode, "Enter how this cashback was paid", 40));
+            request.setPaymentMode(required(mode, "Enter how these rewards were paid", 40));
             request.setPaymentReferenceId(required(reference, "Enter the payment reference", 120));
             if (paidOn == null) {
                 throw new BadRequestException("Enter the payment date");
@@ -159,7 +195,7 @@ public class CashbackWalletService {
         } else {
             walletService.credit(
                     request.getCorporateId(), request.getAmount(), LedgerEntry.CASHBACK,
-                    actor == null ? null : actor.userId(), "Cashback added to the bill wallet");
+                    actor == null ? null : actor.userId(), "Rewards added to the bill wallet");
         }
         decide(request, CashbackRedeemRequest.Status.APPROVED, actor);
         return ownerView(request);
@@ -179,12 +215,39 @@ public class CashbackWalletService {
     }
 
     private CashbackRedeemRequest open(UUID id) {
-        CashbackRedeemRequest request = redeems.findById(id)
-                .orElseThrow(() -> new ResourceNotFoundException("Cashback request not found"));
+        CashbackRedeemRequest request = redeems.lockById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Reward request not found"));
         if (request.getStatus() != CashbackRedeemRequest.Status.PENDING) {
             throw new BadRequestException("This request has already been decided");
         }
         return request;
+    }
+
+    private void lockOwner(CashbackRedeemRequest.OwnerType ownerType, String corporateId, String agentUserId) {
+        if (ownerType == CashbackRedeemRequest.OwnerType.CORPORATE) {
+            corpDetailsRepository.lockById(corporateId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Client not found"));
+            return;
+        }
+        users.lockById(agentUserId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+    }
+
+    private void assertApprovableBalance(CashbackRedeemRequest request) {
+        BigDecimal earned;
+        BigDecimal alreadyApproved;
+        if (request.getOwnerType() == CashbackRedeemRequest.OwnerType.CORPORATE) {
+            earned = money(payments.sumForCorporate(request.getCorporateId(), CashbackPayment.PayeeType.CORPORATE));
+            alreadyApproved = money(redeems.sumForCorporate(
+                    request.getCorporateId(), CashbackRedeemRequest.OwnerType.CORPORATE, CashbackRedeemRequest.Status.APPROVED));
+        } else {
+            earned = money(payments.sumForAgent(request.getAgentUserId(), CashbackPayment.PayeeType.AGENT));
+            alreadyApproved = money(redeems.sumForAgent(request.getAgentUserId(), CashbackRedeemRequest.Status.APPROVED));
+        }
+        BigDecimal unredeemed = earned.subtract(alreadyApproved);
+        if (unredeemed.compareTo(money(request.getAmount())) < 0) {
+            throw new BadRequestException("There are no rewards available to request");
+        }
     }
 
     private void decide(CashbackRedeemRequest request, CashbackRedeemRequest.Status status, AuthenticatedUser actor) {
@@ -198,10 +261,11 @@ public class CashbackWalletService {
             CashbackRedeemRequest.OwnerType ownerType, String corporateId, String agentUserId,
             CashbackRedeemRequest.RequestType type, String amountText, String userId) {
         BigDecimal amount = parseAmount(amountText);
+        lockOwner(ownerType, corporateId, agentUserId);
         BigDecimal remaining = ownerType == CashbackRedeemRequest.OwnerType.CORPORATE
                 ? remainingForCorporate(corporateId) : remainingForAgent(agentUserId);
         if (remaining.signum() <= 0) {
-            throw new BadRequestException("There is no cashback available to request");
+            throw new BadRequestException("There are no rewards available to request");
         }
         if (amount.compareTo(remaining) > 0) {
             refuse(remaining);
@@ -232,33 +296,42 @@ public class CashbackWalletService {
                 redeems.sumForAgent(userId, CashbackRedeemRequest.Status.APPROVED));
     }
 
-    private WalletView unlinked(String payeeName, List<CashbackPayment> credits) {
+    private WalletView unlinked(String payeeName, List<CashbackPayment> credits, Map<UUID, BillPayment> bills) {
         BigDecimal earned = credits.stream()
                 .map(CashbackPayment::getCashbackAmount)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
         return new WalletView(
                 "AGENT", null, null, payeeName, false,
                 money(earned), money(BigDecimal.ZERO), money(earned),
-                creditRows(credits), List.of());
+                creditRows(credits, bills), List.of());
     }
 
     private WalletView view(
             CashbackRedeemRequest.OwnerType ownerType, String corporateId, String agentUserId, String ownerName,
-            List<CashbackPayment> credits, List<CashbackRedeemRequest> activity) {
+            List<CashbackPayment> credits, List<CashbackRedeemRequest> activity, Map<UUID, BillPayment> bills) {
         BigDecimal earned = credits.stream().map(CashbackPayment::getCashbackAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
         BigDecimal pending = sum(activity, CashbackRedeemRequest.Status.PENDING);
         BigDecimal approved = sum(activity, CashbackRedeemRequest.Status.APPROVED);
         return new WalletView(
                 ownerType.name(), corporateId, agentUserId, ownerName, agentUserId != null || corporateId != null,
                 money(earned), money(pending), remaining(earned, pending, approved),
-                creditRows(credits), activity.stream().map(this::activity).toList());
+                creditRows(credits, bills), activity.stream().map(this::activity).toList());
     }
 
-    private List<Credit> creditRows(List<CashbackPayment> credits) {
-        Map<UUID, BillPayment> bills = billPayments.findAllById(
-                        credits.stream().map(CashbackPayment::getBillPaymentId).distinct().toList())
-                .stream()
-                .collect(Collectors.toMap(BillPayment::getId, Function.identity()));
+    private Map<UUID, BillPayment> loadBills(List<CashbackPayment> credits) {
+        List<UUID> ids = credits.stream()
+                .map(CashbackPayment::getBillPaymentId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        return billPayments.findAllById(ids).stream()
+                .collect(Collectors.toMap(BillPayment::getId, Function.identity(), (left, right) -> left));
+    }
+
+    private List<Credit> creditRows(List<CashbackPayment> credits, Map<UUID, BillPayment> bills) {
         return credits.stream().map(row -> {
             BillPayment bill = bills.get(row.getBillPaymentId());
             return new Credit(
@@ -274,21 +347,6 @@ public class CashbackWalletService {
                 request.getId(), request.getRequestType().name(), request.getAmount(), request.getStatus().name(),
                 request.getRequestedAt(), request.getDecidedAt(), request.getPaymentMode(),
                 request.getPaymentReferenceId(), request.getPaymentMadeOn());
-    }
-
-    private static List<CashbackPayment> owned(List<CashbackPayment> credits, String corporateId, String agentUserId) {
-        return credits.stream()
-                .filter(row -> corporateId.equals(row.getCorporateId())
-                        && row.getPayeeType() == CashbackPayment.PayeeType.CORPORATE)
-                .toList();
-    }
-
-    private static List<CashbackRedeemRequest> ownedRequests(
-            List<CashbackRedeemRequest> activity, String corporateId, String agentUserId) {
-        return activity.stream()
-                .filter(row -> row.getOwnerType() == CashbackRedeemRequest.OwnerType.CORPORATE
-                        && corporateId.equals(row.getCorporateId()))
-                .toList();
     }
 
     private String corporateName(String corporateId, List<CashbackPayment> credits) {

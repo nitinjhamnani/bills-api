@@ -10,6 +10,7 @@ import jakarta.persistence.Table;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.DynamicUpdate;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -18,6 +19,7 @@ import java.util.UUID;
 /** Made when the checker verifies a bill a vendor paid. Paytrix then pays the vendor and collects the commission. */
 @Entity
 @Table(name = "vendor_payments")
+@DynamicUpdate
 @Getter
 @Setter
 @NoArgsConstructor

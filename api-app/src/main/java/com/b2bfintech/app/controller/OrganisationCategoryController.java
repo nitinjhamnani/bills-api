@@ -92,6 +92,7 @@ public class OrganisationCategoryController {
 
     @PutMapping("/{categoryId}/operators/{operatorId}")
     @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
+    @org.springframework.transaction.annotation.Transactional
     public OperatorSettingDto setOperator(@PathVariable String categoryId,
                                           @PathVariable String operatorId,
                                           @RequestBody EnabledRequest request,

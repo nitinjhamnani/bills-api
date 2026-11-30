@@ -7,6 +7,14 @@ import com.b2bfintech.billing.repository.BillRepository;
 import com.b2bfintech.common.exception.BadRequestException;
 import com.b2bfintech.organisation.entity.Commission;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
  * A commission cannot be deactivated or deleted while its vendor still holds an unpaid bill on
@@ -23,11 +31,25 @@ public class CommissionBillGuard {
         this.billRepository = billRepository;
     }
 
+    @Transactional(readOnly = true)
     public void assertClear(Commission commission) {
-        long waiting = billPaymentRepository.findAssignedToVendor(commission.getVendorId()).stream()
+        List<BillPayment> candidates = billPaymentRepository.findAssignedToVendor(commission.getVendorId()).stream()
                 .filter(payment -> payment.getOrgStatus() == BillPayment.OrgStatus.PENDING)
                 .filter(payment -> commission.covers(payment.getBillAmount()))
-                .filter(payment -> onOperator(payment, commission))
+                .toList();
+        if (candidates.isEmpty()) {
+            return;
+        }
+        Set<String> billIds = candidates.stream()
+                .map(BillPayment::getBillId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<String, Bill> billsById = billIds.isEmpty()
+                ? Map.of()
+                : billRepository.findAllById(billIds).stream()
+                        .collect(Collectors.toMap(Bill::getId, Function.identity(), (left, right) -> left));
+        long waiting = candidates.stream()
+                .filter(payment -> onOperator(billsById.get(payment.getBillId()), commission))
                 .count();
         if (waiting > 0) {
             throw new BadRequestException(waiting == 1
@@ -37,8 +59,7 @@ public class CommissionBillGuard {
         }
     }
 
-    private boolean onOperator(BillPayment payment, Commission commission) {
-        Bill bill = billRepository.findById(payment.getBillId()).orElse(null);
+    private static boolean onOperator(Bill bill, Commission commission) {
         return bill != null
                 && commission.getCategoryId().equals(bill.getCategoryId())
                 && commission.getOperatorName().equalsIgnoreCase(bill.getOperatorName());

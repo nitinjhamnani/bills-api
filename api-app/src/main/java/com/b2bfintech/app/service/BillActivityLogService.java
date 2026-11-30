@@ -4,6 +4,7 @@ import com.b2bfintech.billing.entity.BillPaymentLog;
 import com.b2bfintech.billing.repository.BillPaymentLogRepository;
 import com.b2bfintech.organisation.repository.AppUserRepository;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.UUID;
@@ -21,6 +22,7 @@ public class BillActivityLogService {
         this.appUserRepository = appUserRepository;
     }
 
+    @Transactional
     public void log(String billId, UUID billPaymentId, BillPaymentLog.EventType eventType, String description, String actor) {
         String signature = sign(actor);
         String text = description;
@@ -44,12 +46,14 @@ public class BillActivityLogService {
         return appUserRepository.findByPhoneNumber(actor).map(user -> user.getUserCode()).orElse(actor);
     }
 
+    @Transactional(readOnly = true)
     public List<BillPaymentLog> listForBill(String billId) {
         return repository.findByBillIdOrderByCreatedAtDesc(billId);
     }
 
     /** Just the events for one specific fetch/payment cycle - what the "Bills against this
      * account" list's per-row detail page shows, as opposed to the whole bill's full history. */
+    @Transactional(readOnly = true)
     public List<BillPaymentLog> listForBillPayment(UUID billPaymentId) {
         return repository.findByBillPaymentIdOrderByCreatedAtDesc(billPaymentId);
     }

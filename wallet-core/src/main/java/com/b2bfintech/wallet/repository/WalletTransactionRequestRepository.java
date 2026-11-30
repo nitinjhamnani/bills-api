@@ -4,6 +4,7 @@ import com.b2bfintech.wallet.entity.WalletTransactionRequest;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -23,7 +24,15 @@ public interface WalletTransactionRequestRepository extends JpaRepository<Wallet
 
     List<WalletTransactionRequest> findByStatusOrderByCreatedDateAsc(WalletTransactionRequest.Status status);
 
+    long countByStatus(WalletTransactionRequest.Status status);
+
+    long countByCorpIdAndStatus(String corpId, WalletTransactionRequest.Status status);
+
     boolean existsByCorpIdAndUtrIgnoreCaseAndStatusNot(String corpId, String utr, WalletTransactionRequest.Status status);
 
     List<WalletTransactionRequest> findByCorpIdAndCreatedDateBetweenOrderByCreatedDateDesc(String corpId, Instant from, Instant to);
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("delete from WalletTransactionRequest r where r.corpId = :corpId")
+    int deleteByCorpId(@Param("corpId") String corpId);
 }

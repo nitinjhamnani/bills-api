@@ -47,7 +47,7 @@ public class CashbackService {
 
     @Transactional(readOnly = true)
     public Cashback get(UUID id) {
-        return repository.findById(id).orElseThrow(() -> new ResourceNotFoundException("Cashback rule not found"));
+        return repository.findById(id).orElseThrow(() -> new ResourceNotFoundException("Reward rule not found"));
     }
 
     @Transactional(readOnly = true)
@@ -112,10 +112,12 @@ public class CashbackService {
         if (active) {
             assertOneActive(cashback);
         }
-        Cashback saved = repository.save(cashback);
-        record(saved.getId(), active ? CashbackLog.Action.ACTIVATED : CashbackLog.Action.DEACTIVATED,
+        java.time.Instant now = java.time.Instant.now();
+        repository.updateActiveStatus(id, active, actor.userId(), now);
+        cashback.setUpdatedAt(now);
+        record(cashback.getId(), active ? CashbackLog.Action.ACTIVATED : CashbackLog.Action.DEACTIVATED,
                 active ? "Activated." : "Deactivated.", actor);
-        return saved;
+        return cashback;
     }
 
     @Transactional
@@ -133,12 +135,12 @@ public class CashbackService {
         }
         if (corporate.getSalesUserId() == null || corporate.getSalesUserId().isBlank()) {
             throw new BadRequestException("Assign a salesperson to " + corporate.getClientName()
-                    + " before splitting cashback");
+                    + " before splitting rewards");
         }
     }
 
     private void applyRates(Cashback cashback, BigDecimal corporateCashback, boolean agentSplit, BigDecimal agentCashback) {
-        BigDecimal corporate = percent(corporateCashback, "Corporate cashback");
+        BigDecimal corporate = percent(corporateCashback, "Corporate reward");
         cashback.setAgentName(null);
         cashback.setAgentNickname(null);
         if (!agentSplit) {
@@ -148,10 +150,10 @@ public class CashbackService {
             cashback.setTotalCashback(corporate);
             return;
         }
-        BigDecimal agent = percent(agentCashback, "Agent cashback");
+        BigDecimal agent = percent(agentCashback, "Agent reward");
         BigDecimal total = corporate.add(agent);
         if (total.compareTo(HUNDRED) > 0) {
-            throw new BadRequestException("Corporate and agent cashback together must be at most 100");
+            throw new BadRequestException("Corporate and agent reward together must be at most 100");
         }
         cashback.setAgentSplit(true);
         cashback.setAgentCashback(agent);
@@ -167,17 +169,17 @@ public class CashbackService {
                 .filter(other -> cashback.getId() == null || !other.getId().equals(cashback.getId()))
                 .ifPresent(other -> {
                     throw new BadRequestException(cashback.getCorporateName()
-                            + " already has an active cashback rule for " + cashback.getOperatorName());
+                            + " already has an active reward rule for " + cashback.getOperatorName());
                 });
     }
 
     private Client requireCorporate(String corporateId) {
         Client corporate = clientService.getById(corporateId);
         if (corporate.getClientType() != Client.ClientType.CORPORATE) {
-            throw new BadRequestException("A cashback rule is only for a corporate");
+            throw new BadRequestException("A reward rule is only for a corporate");
         }
         if (corporate.getStatus() != Client.ClientStatus.ACTIVE && corporate.getStatus() != Client.ClientStatus.PENDING) {
-            throw new BadRequestException(corporate.getClientName() + " is not available for a cashback rule");
+            throw new BadRequestException(corporate.getClientName() + " is not available for a reward rule");
         }
         return corporate;
     }

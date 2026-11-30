@@ -76,9 +76,7 @@ public class VendorCommissionController {
     @GetMapping("/assigned-bills")
     public List<BillDtos.BillPaymentDto> assigned(@AuthenticationPrincipal AuthenticatedUser principal) {
         Client vendor = vendor(principal);
-        return vendorPaymentService.assigned(vendor.getId()).stream()
-                .map(payment -> toDto(payment, vendor.getClientName()))
-                .toList();
+        return toDtos(vendorPaymentService.assigned(vendor.getId()), p -> vendor.getClientName());
     }
 
     @PostMapping("/assigned-bills/{id}/in-progress")
@@ -95,9 +93,9 @@ public class VendorCommissionController {
     public ResponseEntity<byte[]> exportAssigned(
             @RequestParam List<UUID> ids, @AuthenticationPrincipal AuthenticatedUser principal) throws IOException {
         Client vendor = clientAccountGuard.requireActiveVendor(vendor(principal).getId());
-        List<BillDtos.BillPaymentDto> rows = vendorPaymentService.sheetBills(vendor.getId(), ids).stream()
-                .map(payment -> toDto(payment, vendor.getClientName()))
-                .toList();
+        List<BillDtos.BillPaymentDto> rows = toDtos(
+                vendorPaymentService.sheetBills(vendor.getId(), ids),
+                p -> vendor.getClientName());
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"assigned-bills.xlsx\"")
                 .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
@@ -187,11 +185,9 @@ public class VendorCommissionController {
     public List<BillDtos.BillPaymentDto> rejectMany(
             @Valid @RequestBody RejectManyRequest request, @AuthenticationPrincipal AuthenticatedUser principal) {
         Client vendor = clientAccountGuard.requireActiveVendor(vendor(principal).getId());
-        return vendorPaymentService
-                .rejectMany(vendor.getId(), request.billPaymentIds(), request.reason(), principal.phoneNumber())
-                .stream()
-                .map(payment -> toDto(payment, assignedName(payment)))
-                .toList();
+        List<BillPayment> rejected = vendorPaymentService
+                .rejectMany(vendor.getId(), request.billPaymentIds(), request.reason(), principal.phoneNumber());
+        return toDtos(rejected, BillPayment::getBillAssignedToName);
     }
 
     @PostMapping("/assigned-bills/{id}/reject")
@@ -204,16 +200,45 @@ public class VendorCommissionController {
         return toDto(payment, assignedName(payment));
     }
 
+    private List<BillDtos.BillPaymentDto> toDtos(
+            List<BillPayment> payments, java.util.function.Function<BillPayment, String> vendorNameFn) {
+        if (payments.isEmpty()) {
+            return List.of();
+        }
+        var names = categoryLabels.lookup();
+        var billIds = payments.stream()
+                .map(BillPayment::getBillId)
+                .filter(java.util.Objects::nonNull)
+                .collect(Collectors.toSet());
+        var billsById = billIds.isEmpty()
+                ? java.util.Map.<String, Bill>of()
+                : billRepository.findAllById(billIds).stream()
+                        .collect(Collectors.toMap(Bill::getId, java.util.function.Function.identity(), (left, right) -> left));
+        var owedByPaymentId = vendorPaymentRepository.findByBillPaymentIdIn(
+                        payments.stream().map(BillPayment::getId).toList())
+                .stream()
+                .collect(Collectors.toMap(
+                        VendorPayment::getBillPaymentId, java.util.function.Function.identity(), (left, right) -> left));
+        return payments.stream()
+                .map(payment -> {
+                    Bill bill = billsById.get(payment.getBillId());
+                    if (bill == null) {
+                        throw new ResourceNotFoundException("Bill not found");
+                    }
+                    String vName = payment.isWithVendor() ? vendorNameFn.apply(payment) : null;
+                    BillDtos.BillPaymentDto dto = BillDtos.BillPaymentDto.from(
+                            payment, bill, names, false, false, id -> vName, null, null);
+                    VendorPayment owed = owedByPaymentId.get(payment.getId());
+                    if (owed != null && owed.getPaymentStatus() == VendorPayment.PaymentStatus.PAID) {
+                        return dto.withReimbursedAt(owed.getPaymentMadeOn());
+                    }
+                    return dto;
+                })
+                .toList();
+    }
+
     private BillDtos.BillPaymentDto toDto(BillPayment payment, String vendorName) {
-        Bill bill = billRepository.findById(payment.getBillId())
-                .orElseThrow(() -> new ResourceNotFoundException("Bill not found"));
-        BillDtos.BillPaymentDto dto = BillDtos.BillPaymentDto.from(
-                payment, bill, categoryLabels.lookup(), false, false, id -> vendorName,
-                null, null);
-        return vendorPaymentRepository.findByBillPaymentId(payment.getId())
-                .filter(owed -> owed.getPaymentStatus() == VendorPayment.PaymentStatus.PAID)
-                .map(owed -> dto.withReimbursedAt(owed.getPaymentMadeOn()))
-                .orElse(dto);
+        return toDtos(List.of(payment), p -> vendorName).get(0);
     }
 
     private Set<UUID> selected(String vendorClientId, List<UUID> ids) {

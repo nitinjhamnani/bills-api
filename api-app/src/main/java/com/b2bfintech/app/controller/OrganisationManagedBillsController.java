@@ -66,41 +66,32 @@ public class OrganisationManagedBillsController {
     /** Every client's managed bills, or just one client's if {@code clientId} is given. */
     @GetMapping
     public List<BillDtos.ManagedBillDto> list(@RequestParam(required = false) String clientId) {
-        Function<String, String> serviceNames = categoryLabels.lookup();
-        Function<String, String> clientNames = BillDtos.clientNameLookup(clientRepository);
-        Function<String, String> clientCodes = BillDtos.clientCodeLookup(clientRepository);
         List<Bill> bills = clientId != null
                 ? billRepository.findByClientIdOrderByCreatedAtDesc(clientId)
                 : billRepository.findAllByOrderByBillIdDesc();
-        Function<String, String> branches = branchNames();
-        var users = BillDtos.userLookup(appUserRepository);
-        return bills.stream().map(b -> BillDtos.ManagedBillDto.from(b, serviceNames, clientNames, clientCodes, branches, users)).toList();
+        return toManagedBillDtos(bills);
     }
 
     /** Every corporate bill whose latest fetch succeeded and is currently due/unpaid. */
     @GetMapping("/dues")
     public List<BillDtos.ManagedBillDto> listDues(@RequestParam(required = false) String clientId) {
-        Function<String, String> serviceNames = categoryLabels.lookup();
-        Function<String, String> clientNames = BillDtos.clientNameLookup(clientRepository);
-        Function<String, String> clientCodes = BillDtos.clientCodeLookup(clientRepository);
-        List<Bill> bills = clientId != null
-                ? billRepository.findByClientIdOrderByCreatedAtDesc(clientId)
-                : billRepository.findAllByOrderByBillIdDesc();
-        Function<String, String> branches = branchNames();
-        var users = BillDtos.userLookup(appUserRepository);
-        return bills.stream()
-                .filter(OrganisationManagedBillsController::isDueBill)
-                .map(b -> BillDtos.ManagedBillDto.from(b, serviceNames, clientNames, clientCodes, branches, users))
-                .toList();
+        List<Bill> bills = billRepository.findDueBills(clientId);
+        return toManagedBillDtos(bills);
     }
 
-    private static boolean isDueBill(Bill bill) {
-        BillFetch fetch = bill.getLatestFetch();
-        if (fetch == null) return false;
-        if (fetch.getFetchStatus() != BillFetch.FetchStatus.SUCCESS) return false;
-        if (fetch.getBillPaymentStatus() != BillFetch.PaymentStatus.PENDING) return false;
-        return fetch.getBillStatus() == BillFetch.BillStatus.DUE
-                || (fetch.getBillAmount() != null && fetch.getBillAmount().compareTo(java.math.BigDecimal.ZERO) > 0);
+    private List<BillDtos.ManagedBillDto> toManagedBillDtos(List<Bill> bills) {
+        if (bills.isEmpty()) {
+            return List.of();
+        }
+        Function<String, String> serviceNames = categoryLabels.lookup();
+        var clients = BillDtos.clientsById(clientRepository, bills.stream().map(Bill::getClientId).toList());
+        Function<String, String> clientNames = BillDtos.clientNameLookup(clients);
+        Function<String, String> clientCodes = BillDtos.clientCodeLookup(clients);
+        Function<String, String> branches = branchNamesForBills(bills);
+        var users = BillDtos.userLookup(appUserRepository, bills.stream().map(Bill::getUserId).toList());
+        return bills.stream()
+                .map(b -> BillDtos.ManagedBillDto.from(b, serviceNames, clientNames, clientCodes, branches, users))
+                .toList();
     }
 
     @GetMapping("/{billId}")
@@ -119,8 +110,9 @@ public class OrganisationManagedBillsController {
     public List<BillDtos.BillPaymentDto> payments(@PathVariable String billId) {
         Bill bill = getOrThrow(billId);
         Function<String, String> names = categoryLabels.lookup();
+        Function<String, String> branchLookup = singleBranchLookup(bill.getBranchId());
         return billPaymentRepository.findByBillIdOrderByCreatedAtDesc(billId).stream()
-                .map(p -> BillDtos.BillPaymentDto.from(p, bill, names, false, false, null, null, null, branchNames()))
+                .map(p -> BillDtos.BillPaymentDto.from(p, bill, names, false, false, null, null, null, branchLookup))
                 .toList();
     }
 
@@ -128,7 +120,8 @@ public class OrganisationManagedBillsController {
     public BillDtos.BillPaymentDto payment(@PathVariable String billId, @PathVariable UUID paymentId) {
         Bill bill = getOrThrow(billId);
         BillPayment payment = getOwnedPayment(bill, paymentId);
-        return BillDtos.BillPaymentDto.from(payment, bill, categoryLabels.lookup(), false, false, null, null, null, branchNames());
+        return BillDtos.BillPaymentDto.from(
+                payment, bill, categoryLabels.lookup(), false, false, null, null, null, singleBranchLookup(bill.getBranchId()));
     }
 
     @GetMapping("/{billId}/payments/{paymentId}/activity-log")
@@ -152,14 +145,34 @@ public class OrganisationManagedBillsController {
     }
 
     private BillDtos.ManagedBillDto toDto(Bill bill) {
+        var clients = BillDtos.clientsById(clientRepository, List.of(bill.getClientId()));
         return BillDtos.ManagedBillDto.from(
-                bill, categoryLabels.lookup(),
-                BillDtos.clientNameLookup(clientRepository), BillDtos.clientCodeLookup(clientRepository),
-                branchNames(), BillDtos.userLookup(appUserRepository));
+                bill,
+                categoryLabels.lookup(),
+                BillDtos.clientNameLookup(clients),
+                BillDtos.clientCodeLookup(clients),
+                singleBranchLookup(bill.getBranchId()),
+                BillDtos.singleUserLookup(appUserRepository, bill.getUserId()));
     }
 
-    private Function<String, String> branchNames() {
-        return branchRepository.findAll().stream()
-                .collect(Collectors.toMap(Branch::getId, Branch::getName, (left, right) -> left))::get;
+    private Function<String, String> branchNamesForBills(List<Bill> bills) {
+        var branchIds = bills.stream()
+                .map(Bill::getBranchId)
+                .filter(id -> id != null && !id.isBlank())
+                .collect(Collectors.toSet());
+        if (branchIds.isEmpty()) {
+            return id -> null;
+        }
+        var names = branchRepository.findAllById(branchIds).stream()
+                .collect(Collectors.toMap(Branch::getId, Branch::getName, (left, right) -> left));
+        return names::get;
+    }
+
+    private Function<String, String> singleBranchLookup(String branchId) {
+        if (branchId == null || branchId.isBlank()) {
+            return id -> null;
+        }
+        String name = branchRepository.findById(branchId).map(Branch::getName).orElse(null);
+        return id -> branchId.equals(id) ? name : null;
     }
 }

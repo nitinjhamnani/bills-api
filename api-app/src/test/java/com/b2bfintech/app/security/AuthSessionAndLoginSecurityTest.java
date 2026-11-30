@@ -114,6 +114,70 @@ class AuthSessionAndLoginSecurityTest {
                     .filter(s -> !s.isRevoked() && hash.equals(s.getPrevRefreshHash()))
                     .findFirst();
         });
+        when(sessionRepo.findActiveSessionIdsByUserId(anyString())).thenAnswer(inv -> {
+            String uid = inv.getArgument(0);
+            return sessionStore.values().stream()
+                    .filter(s -> uid.equals(s.getUserId()) && !s.isRevoked())
+                    .map(AuthSession::getSessionId)
+                    .toList();
+        });
+        when(sessionRepo.findActiveSessionIdsByClientId(anyString())).thenAnswer(inv -> {
+            String cid = inv.getArgument(0);
+            return sessionStore.values().stream()
+                    .filter(s -> cid.equals(s.getClientId()) && !s.isRevoked())
+                    .map(AuthSession::getSessionId)
+                    .toList();
+        });
+        when(sessionRepo.touchLastSeen(any(UUID.class), any(Instant.class))).thenAnswer(inv -> {
+            UUID sid = inv.getArgument(0);
+            Instant now = inv.getArgument(1);
+            AuthSession s = sessionStore.get(sid);
+            if (s != null && !s.isRevoked()) {
+                s.setLastSeenOn(now);
+                return 1;
+            }
+            return 0;
+        });
+        when(sessionRepo.revokeById(any(UUID.class), any(Instant.class), anyString())).thenAnswer(inv -> {
+            UUID sid = inv.getArgument(0);
+            Instant now = inv.getArgument(1);
+            String reason = inv.getArgument(2);
+            AuthSession s = sessionStore.get(sid);
+            if (s != null && !s.isRevoked()) {
+                s.setRevokedOn(now);
+                s.setRevokedReason(reason);
+                return 1;
+            }
+            return 0;
+        });
+        when(sessionRepo.revokeActiveByUserId(anyString(), any(Instant.class), anyString())).thenAnswer(inv -> {
+            String uid = inv.getArgument(0);
+            Instant now = inv.getArgument(1);
+            String reason = inv.getArgument(2);
+            int count = 0;
+            for (AuthSession s : sessionStore.values()) {
+                if (uid.equals(s.getUserId()) && !s.isRevoked()) {
+                    s.setRevokedOn(now);
+                    s.setRevokedReason(reason);
+                    count++;
+                }
+            }
+            return count;
+        });
+        when(sessionRepo.revokeActiveByClientId(anyString(), any(Instant.class), anyString())).thenAnswer(inv -> {
+            String cid = inv.getArgument(0);
+            Instant now = inv.getArgument(1);
+            String reason = inv.getArgument(2);
+            int count = 0;
+            for (AuthSession s : sessionStore.values()) {
+                if (cid.equals(s.getClientId()) && !s.isRevoked()) {
+                    s.setRevokedOn(now);
+                    s.setRevokedReason(reason);
+                    count++;
+                }
+            }
+            return count;
+        });
 
         AppUserRepository userRepo = mock(AppUserRepository.class);
         when(userRepo.findById(anyString())).thenAnswer(inv -> Optional.ofNullable(userStore.get(inv.getArgument(0))));
@@ -123,12 +187,31 @@ class AuthSessionAndLoginSecurityTest {
                     .filter(u -> id.equals(u.getPhone()) || (u.getEmail() != null && id.equalsIgnoreCase(u.getEmail())))
                     .findFirst();
         });
+        when(userRepo.updatePasswordHash(anyString(), anyString())).thenAnswer(inv -> {
+            AppUser u = userStore.get(inv.getArgument(0));
+            if (u != null) {
+                u.setPassword(inv.getArgument(1));
+                return 1;
+            }
+            return 0;
+        });
+        when(userRepo.updateOwnProfile(anyString(), any(), any())).thenAnswer(inv -> {
+            AppUser u = userStore.get(inv.getArgument(0));
+            if (u != null) {
+                u.setName(inv.getArgument(1));
+                u.setEmail(inv.getArgument(2));
+                return 1;
+            }
+            return 0;
+        });
 
         BranchMembershipRepository membershipRepo = mock(BranchMembershipRepository.class);
         when(membershipRepo.findBranchIdsByUserId(anyString())).thenReturn(List.of());
 
         ClientRepository clientRepo = mock(ClientRepository.class);
         when(clientRepo.findById(anyString())).thenAnswer(inv -> Optional.ofNullable(clientStore.get(inv.getArgument(0))));
+        when(clientRepo.findAccountStatusById(anyString())).thenAnswer(inv ->
+                Optional.ofNullable(clientStore.get(inv.getArgument(0))).map(Client::getStatus));
 
         JwtService jwtService = new JwtService("unit-test-secret-key-at-least-thirty-two-bytes-long-2026", 15);
         sessionService = new AuthSessionService(

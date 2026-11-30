@@ -35,10 +35,26 @@ public class OrganisationClientBillPaymentsController {
 
     @GetMapping
     public List<BillDtos.BillPaymentDto> list(@PathVariable String clientId) {
+        var payments = billPaymentRepository.findByClientIdOrderByCreatedAtDesc(clientId);
+        if (payments.isEmpty()) {
+            return List.of();
+        }
         Function<String, String> names = categoryLabels.lookup();
-        return billPaymentRepository.findByClientIdOrderByCreatedAtDesc(clientId).stream()
+        var billIds = payments.stream()
+                .map(com.b2bfintech.billing.entity.BillPayment::getBillId)
+                .filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
+        var billsById = billIds.isEmpty()
+                ? java.util.Map.<String, Bill>of()
+                : billRepository.findAllById(billIds).stream()
+                        .collect(java.util.stream.Collectors.toMap(
+                                Bill::getId, Function.identity(), (left, right) -> left));
+        return payments.stream()
                 .map(p -> {
-                    Bill bill = billRepository.findById(p.getBillId()).orElseThrow(() -> new ResourceNotFoundException("Bill not found"));
+                    Bill bill = billsById.get(p.getBillId());
+                    if (bill == null) {
+                        throw new ResourceNotFoundException("Bill not found");
+                    }
                     return BillDtos.BillPaymentDto.from(p, bill, names);
                 })
                 .toList();

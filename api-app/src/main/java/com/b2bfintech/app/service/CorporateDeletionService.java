@@ -1,49 +1,153 @@
 package com.b2bfintech.app.service;
 
+import com.b2bfintech.billing.repository.BillDisputeRepository;
+import com.b2bfintech.billing.repository.BillFetchRepository;
+import com.b2bfintech.billing.repository.BillPaymentLogRepository;
+import com.b2bfintech.billing.repository.BillPaymentRejectionRepository;
+import com.b2bfintech.billing.repository.BillPaymentRepository;
+import com.b2bfintech.billing.repository.BillRepository;
+import com.b2bfintech.billing.repository.CashbackPaymentRepository;
+import com.b2bfintech.billing.repository.CashbackRedeemRequestRepository;
+import com.b2bfintech.billing.repository.VendorPaymentRepository;
+import com.b2bfintech.client.repository.SupportTicketMessageRepository;
+import com.b2bfintech.client.repository.SupportTicketReadRepository;
+import com.b2bfintech.client.repository.SupportTicketRepository;
+import com.b2bfintech.common.audit.AuditLogRepository;
 import com.b2bfintech.common.audit.AuditService;
+import com.b2bfintech.common.document.DocumentRepository;
 import com.b2bfintech.common.exception.BadRequestException;
 import com.b2bfintech.common.security.AuthenticatedUser;
 import com.b2bfintech.organisation.entity.AppUser;
 import com.b2bfintech.organisation.entity.Client;
 import com.b2bfintech.organisation.repository.AppUserRepository;
+import com.b2bfintech.organisation.repository.BranchMembershipRepository;
+import com.b2bfintech.organisation.repository.BranchRepository;
+import com.b2bfintech.organisation.repository.CashbackLogRepository;
+import com.b2bfintech.organisation.repository.CashbackRepository;
+import com.b2bfintech.organisation.repository.ClientCategoryConfigRepository;
+import com.b2bfintech.organisation.repository.CorpDetailsRepository;
+import com.b2bfintech.organisation.repository.VendorAssignmentUsageRepository;
 import com.b2bfintech.organisation.service.ClientService;
+import com.b2bfintech.platform.repository.AuthSessionRepository;
 import com.b2bfintech.platform.service.AuthSessionService;
+import com.b2bfintech.wallet.repository.LedgerEntryRepository;
+import com.b2bfintech.wallet.repository.PlatformTransactionRepository;
+import com.b2bfintech.wallet.repository.WalletAccountRepository;
+import com.b2bfintech.wallet.repository.WalletTransactionRequestRepository;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 
 /**
  * Permanently deletes a corporate organisation, all of its users, sessions, branches,
  * bills, bill fetches, bill payments, disputes, wallet ledger entries, support tickets,
- * documents, and category configurations after verifying the Super Admin password.
+ * documents, and category configurations via FK-ordered Spring Data JPA bulk JPQL deletes
+ * after verifying the Super Admin password.
  */
 @Service
 public class CorporateDeletionService {
 
-    private final JdbcTemplate jdbcTemplate;
     private final ClientService clientService;
     private final AppUserRepository appUserRepository;
+    private final CorpDetailsRepository corpDetailsRepository;
+    private final BranchRepository branchRepository;
+    private final BranchMembershipRepository branchMembershipRepository;
+    private final VendorAssignmentUsageRepository vendorAssignmentUsageRepository;
+    private final CashbackRepository cashbackRepository;
+    private final CashbackLogRepository cashbackLogRepository;
+    private final ClientCategoryConfigRepository clientCategoryConfigRepository;
+    private final BillRepository billRepository;
+    private final BillFetchRepository billFetchRepository;
+    private final BillPaymentRepository billPaymentRepository;
+    private final CashbackPaymentRepository cashbackPaymentRepository;
+    private final CashbackRedeemRequestRepository cashbackRedeemRequestRepository;
+    private final VendorPaymentRepository vendorPaymentRepository;
+    private final BillDisputeRepository billDisputeRepository;
+    private final BillPaymentRejectionRepository billPaymentRejectionRepository;
+    private final BillPaymentLogRepository billPaymentLogRepository;
+    private final LedgerEntryRepository ledgerEntryRepository;
+    private final PlatformTransactionRepository platformTransactionRepository;
+    private final WalletTransactionRequestRepository walletTransactionRequestRepository;
+    private final WalletAccountRepository walletAccountRepository;
+    private final SupportTicketReadRepository supportTicketReadRepository;
+    private final SupportTicketMessageRepository supportTicketMessageRepository;
+    private final SupportTicketRepository supportTicketRepository;
+    private final AuthSessionRepository authSessionRepository;
+    private final DocumentRepository documentRepository;
+    private final AuditLogRepository auditLogRepository;
     private final PasswordEncoder passwordEncoder;
     private final AuthSessionService authSessionService;
     private final AuditService auditService;
     private final String configuredSuperAdminPassword;
 
     public CorporateDeletionService(
-            JdbcTemplate jdbcTemplate,
             ClientService clientService,
             AppUserRepository appUserRepository,
+            CorpDetailsRepository corpDetailsRepository,
+            BranchRepository branchRepository,
+            BranchMembershipRepository branchMembershipRepository,
+            VendorAssignmentUsageRepository vendorAssignmentUsageRepository,
+            CashbackRepository cashbackRepository,
+            CashbackLogRepository cashbackLogRepository,
+            ClientCategoryConfigRepository clientCategoryConfigRepository,
+            BillRepository billRepository,
+            BillFetchRepository billFetchRepository,
+            BillPaymentRepository billPaymentRepository,
+            CashbackPaymentRepository cashbackPaymentRepository,
+            CashbackRedeemRequestRepository cashbackRedeemRequestRepository,
+            VendorPaymentRepository vendorPaymentRepository,
+            BillDisputeRepository billDisputeRepository,
+            BillPaymentRejectionRepository billPaymentRejectionRepository,
+            BillPaymentLogRepository billPaymentLogRepository,
+            LedgerEntryRepository ledgerEntryRepository,
+            PlatformTransactionRepository platformTransactionRepository,
+            WalletTransactionRequestRepository walletTransactionRequestRepository,
+            WalletAccountRepository walletAccountRepository,
+            SupportTicketReadRepository supportTicketReadRepository,
+            SupportTicketMessageRepository supportTicketMessageRepository,
+            SupportTicketRepository supportTicketRepository,
+            AuthSessionRepository authSessionRepository,
+            DocumentRepository documentRepository,
+            AuditLogRepository auditLogRepository,
             PasswordEncoder passwordEncoder,
             AuthSessionService authSessionService,
             AuditService auditService,
             @Value("${app.auth.platform-admin-password:}") String configuredSuperAdminPassword) {
-        this.jdbcTemplate = jdbcTemplate;
         this.clientService = clientService;
         this.appUserRepository = appUserRepository;
+        this.corpDetailsRepository = corpDetailsRepository;
+        this.branchRepository = branchRepository;
+        this.branchMembershipRepository = branchMembershipRepository;
+        this.vendorAssignmentUsageRepository = vendorAssignmentUsageRepository;
+        this.cashbackRepository = cashbackRepository;
+        this.cashbackLogRepository = cashbackLogRepository;
+        this.clientCategoryConfigRepository = clientCategoryConfigRepository;
+        this.billRepository = billRepository;
+        this.billFetchRepository = billFetchRepository;
+        this.billPaymentRepository = billPaymentRepository;
+        this.cashbackPaymentRepository = cashbackPaymentRepository;
+        this.cashbackRedeemRequestRepository = cashbackRedeemRequestRepository;
+        this.vendorPaymentRepository = vendorPaymentRepository;
+        this.billDisputeRepository = billDisputeRepository;
+        this.billPaymentRejectionRepository = billPaymentRejectionRepository;
+        this.billPaymentLogRepository = billPaymentLogRepository;
+        this.ledgerEntryRepository = ledgerEntryRepository;
+        this.platformTransactionRepository = platformTransactionRepository;
+        this.walletTransactionRequestRepository = walletTransactionRequestRepository;
+        this.walletAccountRepository = walletAccountRepository;
+        this.supportTicketReadRepository = supportTicketReadRepository;
+        this.supportTicketMessageRepository = supportTicketMessageRepository;
+        this.supportTicketRepository = supportTicketRepository;
+        this.authSessionRepository = authSessionRepository;
+        this.documentRepository = documentRepository;
+        this.auditLogRepository = auditLogRepository;
         this.passwordEncoder = passwordEncoder;
         this.authSessionService = authSessionService;
         this.auditService = auditService;
@@ -66,97 +170,100 @@ public class CorporateDeletionService {
         }
         String corpName = client.getClientName();
 
-        List<AppUser> corpUsers = appUserRepository.findByUserOrgId(corpId);
+        List<String> userIds = appUserRepository.findIdsByUserOrgId(corpId);
+        List<String> branchIds = branchRepository.findIdsBySourceId(corpId);
+
         authSessionService.revokeAllForClient(corpId, "CORPORATE_DELETED");
-        for (AppUser user : corpUsers) {
-            authSessionService.revokeAllForUser(user.getUserId(), "CORPORATE_DELETED");
+        for (String userId : userIds) {
+            authSessionService.revokeAllForUser(userId, "CORPORATE_DELETED");
         }
 
-        // 1. Delete children of bill_payment and bills for this corporate
-        String corpBillsSubquery =
-                "SELECT bill_id FROM bills WHERE source_id = ? "
-                + "OR branch_id IN (SELECT branch_id FROM branch WHERE branch_source_id = ?) "
-                + "OR user_id IN (SELECT user_id FROM app_user WHERE user_org_id = ?)";
-        String corpFetchesSubquery =
-                "SELECT bill_fetch_id FROM bill_fetch WHERE bill_id IN (" + corpBillsSubquery + ")";
-        String corpPaymentsSubquery =
-                "SELECT id FROM bill_payment WHERE corp_id = ? "
-                + "OR bill_id IN (" + corpBillsSubquery + ") "
-                + "OR bill_fetch_id IN (" + corpFetchesSubquery + ")";
+        Set<String> billIds = new LinkedHashSet<>(billRepository.findIdsBySourceId(corpId));
+        if (!branchIds.isEmpty()) {
+            billIds.addAll(billRepository.findIdsByBranchIdIn(branchIds));
+        }
+        if (!userIds.isEmpty()) {
+            billIds.addAll(billRepository.findIdsByUserIdIn(userIds));
+        }
 
-        jdbcTemplate.update(
-                "DELETE FROM vendor_payments WHERE bill_payment_id IN (" + corpPaymentsSubquery + ")",
-                corpId, corpId, corpId, corpId, corpId, corpId, corpId);
-        jdbcTemplate.update(
-                "DELETE FROM bill_dispute WHERE bill_payment_id IN (" + corpPaymentsSubquery + ")",
-                corpId, corpId, corpId, corpId, corpId, corpId, corpId);
-        jdbcTemplate.update(
-                "DELETE FROM bill_payment_rejection WHERE bill_payment_id IN (" + corpPaymentsSubquery + ")",
-                corpId, corpId, corpId, corpId, corpId, corpId, corpId);
-        jdbcTemplate.update(
-                "DELETE FROM bill_payment_log WHERE bill_id IN (" + corpBillsSubquery + ") "
-                + "OR bill_payment_id IN (" + corpPaymentsSubquery + ")",
-                corpId, corpId, corpId, corpId, corpId, corpId, corpId, corpId, corpId, corpId);
-        jdbcTemplate.update(
-                "DELETE FROM bill_payment WHERE id IN (" + corpPaymentsSubquery + ")",
-                corpId, corpId, corpId, corpId, corpId, corpId, corpId);
-        jdbcTemplate.update(
-                "DELETE FROM bill_fetch WHERE bill_id IN (" + corpBillsSubquery + ")",
-                corpId, corpId, corpId);
-        jdbcTemplate.update(
-                "DELETE FROM bills WHERE bill_id IN (" + corpBillsSubquery + ")",
-                corpId, corpId, corpId);
+        Set<UUID> fetchIds = billIds.isEmpty()
+                ? Set.of()
+                : new LinkedHashSet<>(billFetchRepository.findIdsByBillIdIn(billIds));
 
-        // 2. Delete wallet, ledger transactions, platform transactions, and top-up requests
-        jdbcTemplate.update(
-                "DELETE FROM wallet_transactions WHERE wallet_id IN (SELECT id FROM wallet WHERE wallet_user_id = ?)",
-                corpId);
-        jdbcTemplate.update(
-                "DELETE FROM platform_transaction WHERE wallet_id IN (SELECT id FROM wallet WHERE wallet_user_id = ?)",
-                corpId);
-        jdbcTemplate.update(
-                "DELETE FROM wallet_transaction_request WHERE corp_id = ?",
-                corpId);
-        jdbcTemplate.update(
-                "DELETE FROM wallet WHERE wallet_user_id = ?",
-                corpId);
+        Set<UUID> paymentIds = new LinkedHashSet<>(billPaymentRepository.findIdsByCorpId(corpId));
+        if (!billIds.isEmpty()) {
+            paymentIds.addAll(billPaymentRepository.findIdsByBillIdIn(billIds));
+        }
+        if (!fetchIds.isEmpty()) {
+            paymentIds.addAll(billPaymentRepository.findIdsByBillFetchIdIn(fetchIds));
+        }
+
+        // 1. Delete children of bill_payment and bills in strict FK order
+        if (!paymentIds.isEmpty()) {
+            vendorAssignmentUsageRepository.deleteByBillPaymentIdIn(paymentIds);
+        }
+        cashbackPaymentRepository.deleteByCorporateId(corpId);
+        if (!paymentIds.isEmpty()) {
+            cashbackPaymentRepository.deleteByBillPaymentIdIn(paymentIds);
+            vendorPaymentRepository.deleteByBillPaymentIdIn(paymentIds);
+            billDisputeRepository.deleteByBillPaymentIdIn(paymentIds);
+            billPaymentRejectionRepository.deleteByBillPaymentIdIn(paymentIds);
+        }
+        if (!billIds.isEmpty()) {
+            billPaymentLogRepository.deleteByBillIdIn(billIds);
+        }
+        if (!paymentIds.isEmpty()) {
+            billPaymentLogRepository.deleteByBillPaymentIdIn(paymentIds);
+            billPaymentRepository.deleteByIdIn(paymentIds);
+        }
+        if (!billIds.isEmpty()) {
+            billRepository.clearLatestFetchByBillIdIn(billIds);
+            billFetchRepository.deleteByBillIdIn(billIds);
+            billRepository.deleteByBillIdIn(billIds);
+        }
+
+        // 2. Delete wallet, ledger entries, platform transactions, and top-up requests
+        ledgerEntryRepository.deleteByWalletOwnerId(corpId);
+        platformTransactionRepository.deleteByWalletOwnerId(corpId);
+        walletTransactionRequestRepository.deleteByCorpId(corpId);
+        walletAccountRepository.deleteByWalletUserId(corpId);
 
         // 3. Delete support tickets, messages, and read receipts
-        jdbcTemplate.update(
-                "DELETE FROM support_ticket_read WHERE ticket_id IN (SELECT id FROM support_ticket WHERE client_id = ?) "
-                + "OR user_id IN (SELECT user_id FROM app_user WHERE user_org_id = ?)",
-                corpId, corpId);
-        jdbcTemplate.update(
-                "DELETE FROM support_ticket_message WHERE ticket_id IN (SELECT id FROM support_ticket WHERE client_id = ?) "
-                + "OR author_user_id IN (SELECT user_id FROM app_user WHERE user_org_id = ?)",
-                corpId, corpId);
-        jdbcTemplate.update(
-                "DELETE FROM support_ticket WHERE client_id = ?",
-                corpId);
+        supportTicketReadRepository.deleteByTicketClientId(corpId);
+        if (!userIds.isEmpty()) {
+            supportTicketReadRepository.deleteByUserIdIn(userIds);
+        }
+        supportTicketMessageRepository.deleteByTicketClientId(corpId);
+        if (!userIds.isEmpty()) {
+            supportTicketMessageRepository.deleteByAuthorUserIdIn(userIds);
+        }
+        supportTicketRepository.deleteByClientId(corpId);
 
-        // 4. Delete branch user mappings and branches
-        jdbcTemplate.update(
-                "DELETE FROM branch_user_mapping WHERE branch_id IN (SELECT branch_id FROM branch WHERE branch_source_id = ?) "
-                + "OR user_id IN (SELECT user_id FROM app_user WHERE user_org_id = ?)",
-                corpId, corpId);
-        jdbcTemplate.update(
-                "DELETE FROM branch WHERE branch_source_id = ?",
-                corpId);
+        // 4. Delete branch memberships and branches
+        branchMembershipRepository.deleteByCorporateBranches(corpId);
+        if (!userIds.isEmpty()) {
+            branchMembershipRepository.deleteByUserIdIn(userIds);
+        }
+        branchRepository.deleteBySourceId(corpId);
 
-        // 5. Delete category configs, documents, auth sessions, and audit logs for this corporate & its users
-        jdbcTemplate.update("DELETE FROM client_category_config WHERE client_id = ?", corpId);
-        jdbcTemplate.update("DELETE FROM document WHERE owner_id = ?", corpId);
-        jdbcTemplate.update(
-                "DELETE FROM auth_session WHERE client_id = ? OR user_id IN (SELECT user_id FROM app_user WHERE user_org_id = ?)",
-                corpId, corpId);
-        jdbcTemplate.update(
-                "DELETE FROM audit_log WHERE (entity_type = 'Client' AND entity_id = ?) "
-                + "OR actor_user_id IN (SELECT user_id FROM app_user WHERE user_org_id = ?)",
-                corpId, corpId);
+        // 5. Delete reward rules, logs, redeem requests, category configs, documents, sessions, and audit logs
+        cashbackRedeemRequestRepository.deleteByCorporateId(corpId);
+        cashbackLogRepository.deleteByCorporateId(corpId);
+        cashbackRepository.deleteByCorporateId(corpId);
+        clientCategoryConfigRepository.deleteByClientId(corpId);
+        documentRepository.deleteByOwnerId(corpId);
+        authSessionRepository.deleteByClientId(corpId);
+        if (!userIds.isEmpty()) {
+            authSessionRepository.deleteByUserIdIn(userIds);
+        }
+        auditLogRepository.deleteByClientEntity(corpId);
+        if (!userIds.isEmpty()) {
+            auditLogRepository.deleteByActorUserIdIn(userIds);
+        }
 
-        // 6. Delete all users of this corporate and the corporate row itself
-        jdbcTemplate.update("DELETE FROM app_user WHERE user_org_id = ?", corpId);
-        jdbcTemplate.update("DELETE FROM corp_details WHERE corp_id = ?", corpId);
+        // 6. Delete corporate users and corporate row
+        appUserRepository.deleteByUserOrgId(corpId);
+        corpDetailsRepository.deleteByCorpId(corpId);
 
         auditService.record(
                 "CORPORATE_DELETED",

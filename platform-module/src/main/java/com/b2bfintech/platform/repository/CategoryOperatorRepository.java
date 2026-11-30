@@ -4,6 +4,9 @@ import com.b2bfintech.common.spi.bbps.BbpsProvider;
 import com.b2bfintech.platform.entity.CategoryOperatorEntity;
 import com.b2bfintech.platform.model.CategoryOperator;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
@@ -24,6 +27,29 @@ public interface CategoryOperatorRepository extends JpaRepository<CategoryOperat
 
     List<CategoryOperatorEntity> findByOperatorIdAndActiveTrue(String operatorId);
 
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("""
+            update CategoryOperatorEntity o
+               set o.active = :active
+             where o.categoryId = :categoryId
+               and o.operatorId = :operatorId
+            """)
+    int updateOperatorActive(
+            @Param("categoryId") UUID categoryId,
+            @Param("operatorId") String operatorId,
+            @Param("active") boolean active);
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("""
+            update CategoryOperatorEntity o
+               set o.operatorParams = :operatorParams
+             where o.operatorId = :operatorId
+               and o.active = true
+            """)
+    int updateActiveOperatorParams(
+            @Param("operatorId") String operatorId,
+            @Param("operatorParams") String operatorParams);
+
     default List<CategoryOperator> findAllByCategory(UUID categoryId) {
         return findByCategoryIdOrderByOperatorNameAsc(categoryId).stream()
                 .map(CategoryOperatorEntity::toModel)
@@ -38,13 +64,13 @@ public interface CategoryOperatorRepository extends JpaRepository<CategoryOperat
 
     @Transactional
     default Optional<CategoryOperator> setOperatorActive(UUID categoryId, String operatorId, boolean active) {
-        List<CategoryOperatorEntity> rows = findByCategoryIdAndOperatorId(categoryId, operatorId);
-        if (rows.isEmpty()) {
+        int updated = updateOperatorActive(categoryId, operatorId, active);
+        if (updated == 0) {
             return Optional.empty();
         }
-        rows.forEach(row -> row.setActive(active));
-        saveAll(rows);
-        return Optional.of(rows.get(0).toModel());
+        return findByCategoryIdAndOperatorId(categoryId, operatorId).stream()
+                .findFirst()
+                .map(CategoryOperatorEntity::toModel);
     }
 
     default Optional<CategoryOperator> findActiveByOperatorId(String operatorId) {
@@ -67,8 +93,6 @@ public interface CategoryOperatorRepository extends JpaRepository<CategoryOperat
 
     @Transactional
     default void saveParams(String operatorId, String operatorParams) {
-        List<CategoryOperatorEntity> rows = findByOperatorIdAndActiveTrue(operatorId);
-        rows.forEach(row -> row.setOperatorParams(operatorParams));
-        saveAll(rows);
+        updateActiveOperatorParams(operatorId, operatorParams);
     }
 }

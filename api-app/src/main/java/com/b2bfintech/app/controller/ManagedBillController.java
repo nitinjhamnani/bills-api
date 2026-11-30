@@ -155,11 +155,18 @@ public class ManagedBillController {
     public List<BillDtos.ManagedBillDto> list(@PathVariable String clientId, @AuthenticationPrincipal AuthenticatedUser principal) {
         ClientScopeGuard.assertCorporateAccess(principal, clientId);
         Function<String, String> names = categoryLabels.lookup();
-        Function<String, String> branches = branchNames();
-        var users = BillDtos.userLookup(appUserRepository);
-        return billRepository.findByClientIdOrderByCreatedAtDesc(clientId).stream()
-                .filter(bill -> visibleTo(principal, bill))
-                .map(b -> BillDtos.ManagedBillDto.from(b, names, null, null, branches, users)).toList();
+        Function<String, String> branches = branchNames(clientId);
+        Set<String> allowedBranches = "BRANCH_USER".equals(principal.role())
+                ? new java.util.HashSet<>(branchService.branchIdsFor(principal))
+                : null;
+        List<Bill> visible = billRepository.findByClientIdOrderByCreatedAtDesc(clientId).stream()
+                .filter(bill -> allowedBranches == null
+                        || (bill.getBranchId() != null && allowedBranches.contains(bill.getBranchId())))
+                .toList();
+        var users = BillDtos.userLookup(appUserRepository, visible.stream().map(Bill::getUserId).toList());
+        return visible.stream()
+                .map(b -> BillDtos.ManagedBillDto.from(b, names, null, null, branches, users))
+                .toList();
     }
 
     @GetMapping("/{billId}")
@@ -197,7 +204,8 @@ public class ManagedBillController {
         ClientScopeGuard.assertCorporateAccess(principal, clientId);
         Bill bill = ownedBill(clientId, billId, principal);
         BillPayment payment = getOwnedPayment(bill, paymentId);
-        return BillDtos.BillPaymentDto.from(payment, bill, categoryLabels.lookup(), false, false, null, null, null, branchNames());
+        return BillDtos.BillPaymentDto.from(
+                payment, bill, categoryLabels.lookup(), false, false, null, null, null, singleBranchLookup(bill.getBranchId()));
     }
 
     /** Just this one cycle's activity - as opposed to {@link #activityLog}, which is the whole bill's history. */
@@ -246,7 +254,12 @@ public class ManagedBillController {
 
     private BillDtos.ManagedBillDto toDto(Bill bill) {
         return BillDtos.ManagedBillDto.from(
-                bill, categoryLabels.lookup(), null, null, branchNames(), BillDtos.userLookup(appUserRepository));
+                bill,
+                categoryLabels.lookup(),
+                null,
+                null,
+                singleBranchLookup(bill.getBranchId()),
+                BillDtos.singleUserLookup(appUserRepository, bill.getUserId()));
     }
 
     private Bill ownedBill(String clientId, String billId, AuthenticatedUser principal) {
@@ -294,9 +307,17 @@ public class ManagedBillController {
         return branch.getId();
     }
 
-    private Function<String, String> branchNames() {
-        return branchRepository.findAll().stream()
+    private Function<String, String> branchNames(String clientId) {
+        return branchRepository.findBySourceIdOrderByNameAsc(clientId).stream()
                 .collect(Collectors.toMap(Branch::getId, Branch::getName, (left, right) -> left))::get;
+    }
+
+    private Function<String, String> singleBranchLookup(String branchId) {
+        if (branchId == null || branchId.isBlank()) {
+            return id -> null;
+        }
+        String name = branchRepository.findById(branchId).map(Branch::getName).orElse(null);
+        return id -> branchId.equals(id) ? name : null;
     }
 
     public record CreateRequest(

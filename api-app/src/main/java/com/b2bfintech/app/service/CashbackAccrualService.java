@@ -11,6 +11,7 @@ import com.b2bfintech.organisation.repository.AppUserRepository;
 import com.b2bfintech.organisation.service.CashbackService;
 import com.b2bfintech.organisation.service.ClientService;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -35,6 +36,7 @@ public class CashbackAccrualService {
         this.users = users;
     }
 
+    @Transactional
     public void record(BillPayment payment, Bill bill) {
         if (payment == null || payment.getId() == null || bill == null || payments.existsByBillPaymentId(payment.getId())) {
             return;

@@ -12,6 +12,7 @@ import jakarta.persistence.Table;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.DynamicUpdate;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -20,6 +21,7 @@ import java.util.UUID;
 /** A corporate's cashback for one operator. Only an approved, active row is used when the corporate pays. */
 @Entity
 @Table(name = "cashbacks")
+@DynamicUpdate
 @Getter
 @Setter
 @NoArgsConstructor

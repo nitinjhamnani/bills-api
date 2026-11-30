@@ -60,24 +60,37 @@ public class OrganisationUserController {
 
     @GetMapping
     public List<UserDto> list() {
-        return tenantUserService.listAll().stream()
-                .filter(AppUser::isPaytrix)
-                .filter(user -> !user.isSuperAdmin())
+        return tenantUserService.listPlatformUsers().stream()
                 .map(UserDto::from)
                 .toList();
     }
 
     @GetMapping("/directory")
     public List<DirectoryUserDto> directory() {
-        Map<String, Client> clientsById = clientService.listAll().stream()
-                .collect(Collectors.toMap(Client::getId, Function.identity(), (a, b) -> a));
-        return tenantUserService.listAll().stream()
-                .filter(user -> !user.isSuperAdmin())
-                .map(user -> toDirectoryDto(user, clientsById))
+        List<AppUser> users = tenantUserService.listDirectoryUsers();
+        Set<String> orgIds = users.stream()
+                .filter(u -> !u.isPaytrix())
+                .map(AppUser::organisationId)
+                .filter(java.util.Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<String, Client> clientsById = orgIds.isEmpty()
+                ? Map.of()
+                : clientService.findByIds(orgIds).stream()
+                        .collect(Collectors.toMap(Client::getId, Function.identity(), (a, b) -> a));
+        List<String> corpUserIds = users.stream()
+                .filter(u -> u.hasUserType(AppUser.UserType.CORP_USER) || u.hasUserType(AppUser.UserType.CORP_ADMIN))
+                .map(AppUser::getUserId)
+                .toList();
+        Map<String, List<Branch>> branchesByUser = branchService.branchesByUserAcrossOrgs(corpUserIds);
+        return users.stream()
+                .map(user -> toDirectoryDto(user, clientsById, branchesByUser))
                 .toList();
     }
 
-    private DirectoryUserDto toDirectoryDto(AppUser user, Map<String, Client> clientsById) {
+    private DirectoryUserDto toDirectoryDto(
+            AppUser user,
+            Map<String, Client> clientsById,
+            Map<String, List<Branch>> branchesByUser) {
         if (user.isPaytrix()) {
             return new DirectoryUserDto(
                     user.getId(),
@@ -99,12 +112,15 @@ public class OrganisationUserController {
                 || user.hasUserType(AppUser.UserType.VENDOR_USER)
                 || (client != null && client.getClientType() == Client.ClientType.VENDOR);
         String scope = vendor ? "VENDOR" : "CORPORATE";
-        String role = vendor ? user.getRole().getName() : branchService.screenRole(user);
-        List<ClientController.UserBranchDto> branches = List.of();
-        if (!vendor && client != null) {
-            List<Branch> assigned = branchService.branchesForUser(client.getId(), user.getUserId());
-            branches = assigned.stream().map(ClientController.UserBranchDto::from).toList();
-        }
+        List<Branch> assigned = (!vendor && client != null)
+                ? branchesByUser.getOrDefault(user.getUserId(), List.of())
+                : List.of();
+        String role = vendor
+                ? user.getRole().getName()
+                : branchService.screenRole(user, !assigned.isEmpty());
+        List<ClientController.UserBranchDto> branches = assigned.stream()
+                .map(ClientController.UserBranchDto::from)
+                .toList();
         return new DirectoryUserDto(
                 user.getId(),
                 user.getUserCode(),

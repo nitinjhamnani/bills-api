@@ -16,8 +16,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -30,22 +33,51 @@ final class BillDtos {
     private BillDtos() {
     }
 
-    static Function<String, String> clientNameLookup(ClientRepository clientRepository) {
-        Map<String, String> names = clientRepository.findAll().stream()
-                .collect(Collectors.toMap(Client::getId, Client::getClientName, (a, b) -> a));
-        return id -> names.getOrDefault(id, "Unknown client");
+    static Map<String, Client> clientsById(ClientRepository clientRepository, Collection<String> rawIds) {
+        if (rawIds == null || rawIds.isEmpty()) {
+            return Map.of();
+        }
+        Set<String> ids = rawIds.stream().filter(Objects::nonNull).collect(Collectors.toSet());
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        return clientRepository.findAllById(ids).stream()
+                .collect(Collectors.toMap(Client::getId, Function.identity(), (a, b) -> a));
     }
 
-    static Function<String, String> clientCodeLookup(ClientRepository clientRepository) {
-        Map<String, String> codes = clientRepository.findAll().stream()
-                .collect(Collectors.toMap(Client::getId, c -> c.getClientCode() != null ? c.getClientCode() : "", (a, b) -> a));
-        return id -> codes.getOrDefault(id, "");
+    static Function<String, String> clientNameLookup(Map<String, Client> clients) {
+        return id -> {
+            Client c = id == null ? null : clients.get(id);
+            return c != null ? c.getClientName() : "Unknown client";
+        };
     }
 
-    static Function<String, AppUser> userLookup(AppUserRepository appUserRepository) {
-        Map<String, AppUser> users = appUserRepository.findAll().stream()
+    static Function<String, String> clientCodeLookup(Map<String, Client> clients) {
+        return id -> {
+            Client c = id == null ? null : clients.get(id);
+            return c != null && c.getClientCode() != null ? c.getClientCode() : "";
+        };
+    }
+
+    static Function<String, AppUser> userLookup(AppUserRepository appUserRepository, Collection<String> rawIds) {
+        if (rawIds == null || rawIds.isEmpty()) {
+            return id -> null;
+        }
+        Set<String> ids = rawIds.stream().filter(Objects::nonNull).collect(Collectors.toSet());
+        if (ids.isEmpty()) {
+            return id -> null;
+        }
+        Map<String, AppUser> users = appUserRepository.findAllById(ids).stream()
                 .collect(Collectors.toMap(AppUser::getUserId, Function.identity(), (a, b) -> a));
         return users::get;
+    }
+
+    static Function<String, AppUser> singleUserLookup(AppUserRepository appUserRepository, String userId) {
+        if (userId == null || userId.isBlank()) {
+            return id -> null;
+        }
+        AppUser found = appUserRepository.findById(userId).orElse(null);
+        return id -> userId.equals(id) ? found : null;
     }
 
     private static String creatorRoleLabel(AppUser user) {

@@ -111,11 +111,15 @@ public class CommissionService {
         if (commission.getStatus() == Commission.Status.APPROVED) {
             throw new BadRequestException("This commission is already approved");
         }
+        java.time.Instant now = java.time.Instant.now();
+        if (repository.markApproved(id, actor.userId(), now) == 0) {
+            throw new BadRequestException("This commission is already approved");
+        }
         commission.setStatus(Commission.Status.APPROVED);
         commission.setUpdatedById(actor.userId());
-        Commission saved = repository.save(commission);
-        record(saved.getId(), CommissionLog.Action.APPROVED, "Approved.", actor);
-        return saved;
+        commission.setUpdatedAt(now);
+        record(commission.getId(), CommissionLog.Action.APPROVED, "Approved.", actor);
+        return commission;
     }
 
     @Transactional
@@ -129,10 +133,12 @@ public class CommissionService {
         if (active) {
             assertNoOverlap(commission);
         }
-        Commission saved = repository.save(commission);
-        record(saved.getId(), active ? CommissionLog.Action.ACTIVATED : CommissionLog.Action.DEACTIVATED,
+        java.time.Instant now = java.time.Instant.now();
+        repository.updateActiveStatus(id, active, actor.userId(), now);
+        commission.setUpdatedAt(now);
+        record(commission.getId(), active ? CommissionLog.Action.ACTIVATED : CommissionLog.Action.DEACTIVATED,
                 active ? "Activated." : "Deactivated.", actor);
-        return saved;
+        return commission;
     }
 
     @Transactional

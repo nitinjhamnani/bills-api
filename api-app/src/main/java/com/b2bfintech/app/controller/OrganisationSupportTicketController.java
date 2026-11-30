@@ -36,9 +36,13 @@ public class OrganisationSupportTicketController {
 
     @GetMapping
     public List<TicketDto> list(@AuthenticationPrincipal AuthenticatedUser principal) {
-        Function<String, String> clientNames = clientNameLookup();
-        Function<String, String> clientCodes = clientCodeLookup();
         List<SupportTicket> tickets = service.listAll();
+        if (tickets.isEmpty()) {
+            return List.of();
+        }
+        var clients = BillDtos.clientsById(clientRepository, tickets.stream().map(SupportTicket::getClientId).toList());
+        Function<String, String> clientNames = BillDtos.clientNameLookup(clients);
+        Function<String, String> clientCodes = BillDtos.clientCodeLookup(clients);
         List<UUID> ids = tickets.stream().map(SupportTicket::getId).toList();
         Map<UUID, SupportTicketMessage> latest = service.latestMessages(ids);
         Map<UUID, Boolean> unread = service.unreadByTicket(
@@ -50,8 +54,7 @@ public class OrganisationSupportTicketController {
 
     @GetMapping("/unread-summary")
     public UnreadSummaryDto unreadSummary(@AuthenticationPrincipal AuthenticatedUser principal) {
-        return new UnreadSummaryDto(service.unreadTicketCount(
-                principal.userId(), SupportTicketMessage.AuthorSide.CLIENT, service.listAll()));
+        return new UnreadSummaryDto(service.unreadCountForOrganisation(principal.userId()));
     }
 
     @GetMapping("/{id}/messages")
@@ -70,6 +73,7 @@ public class OrganisationSupportTicketController {
 
     @PostMapping("/{id}/pick-up")
     @PreAuthorize("hasAnyRole('ORGANISATION_ADMIN','MAKER','CHECKER')")
+    @org.springframework.transaction.annotation.Transactional
     public TicketDto pickUp(@PathVariable UUID id, @AuthenticationPrincipal AuthenticatedUser principal) {
         SupportTicket ticket = service.pickUp(id, principal.phoneNumber());
         service.markRead(id, principal.userId());
@@ -78,6 +82,7 @@ public class OrganisationSupportTicketController {
 
     @PostMapping("/{id}/resolve")
     @PreAuthorize("hasAnyRole('ORGANISATION_ADMIN','MAKER','CHECKER')")
+    @org.springframework.transaction.annotation.Transactional
     public TicketDto resolve(@PathVariable UUID id, @Valid @RequestBody ResolveRequest request,
                               @AuthenticationPrincipal AuthenticatedUser principal) {
         SupportTicket ticket = service.resolve(
@@ -87,22 +92,14 @@ public class OrganisationSupportTicketController {
         return toDto(ticket);
     }
 
-    private Function<String, String> clientNameLookup() {
-        Map<String, String> names = clientRepository.findAll().stream()
-                .collect(Collectors.toMap(Client::getId, Client::getClientName, (a, b) -> a));
-        return id -> names.getOrDefault(id, "Unknown client");
-    }
-
-    private Function<String, String> clientCodeLookup() {
-        Map<String, String> codes = clientRepository.findAll().stream()
-                .collect(Collectors.toMap(Client::getId, c -> c.getClientCode() != null ? c.getClientCode() : "", (a, b) -> a));
-        return id -> codes.getOrDefault(id, "");
-    }
-
     private TicketDto toDto(SupportTicket ticket) {
+        var clients = BillDtos.clientsById(clientRepository, List.of(ticket.getClientId()));
         return TicketDto.from(
-                ticket, clientNameLookup(), clientCodeLookup(),
-                service.latestMessages(List.of(ticket.getId())).get(ticket.getId()), false);
+                ticket,
+                BillDtos.clientNameLookup(clients),
+                BillDtos.clientCodeLookup(clients),
+                service.latestMessages(List.of(ticket.getId())).get(ticket.getId()),
+                false);
     }
 
     public record UnreadSummaryDto(int unreadTicketCount) {

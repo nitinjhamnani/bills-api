@@ -53,8 +53,15 @@ public class SalesPortfolioService {
     public SalesDashboard dashboard(String salesUserId) {
         Instant monthStart = LocalDate.now(IST).withDayOfMonth(1).atStartOfDay(IST).toInstant();
         Instant nextMonth = LocalDate.now(IST).withDayOfMonth(1).plusMonths(1).atStartOfDay(IST).toInstant();
-        List<CorporateSummary> corporates = ownedCorporates(salesUserId).stream()
-                .map(client -> summarize(client, monthStart, nextMonth))
+        List<Client> owned = ownedCorporates(salesUserId);
+        List<String> corpIds = owned.stream().map(Client::getId).toList();
+        Map<String, List<BillPayment>> paymentsByCorp = corpIds.isEmpty()
+                ? Map.of()
+                : billPaymentRepository.findByCorpIdInOrderByCorpPaymentOnDesc(corpIds).stream()
+                        .collect(Collectors.groupingBy(BillPayment::getClientId));
+        List<CorporateSummary> corporates = owned.stream()
+                .map(client -> summarize(
+                        client, paymentsByCorp.getOrDefault(client.getId(), List.of()), monthStart, nextMonth))
                 .toList();
         BigDecimal businessAmount = corporates.stream()
                 .map(CorporateSummary::businessAmount)
@@ -83,16 +90,10 @@ public class SalesPortfolioService {
             Set<String> requested = new HashSet<>(clientIds);
             corporates = corporates.stream().filter(client -> requested.contains(client.getId())).toList();
         }
-        List<BillPayment> matched = new ArrayList<>();
         Map<String, Client> owners = corporates.stream().collect(Collectors.toMap(Client::getId, Function.identity()));
-        for (Client client : corporates) {
-            for (BillPayment payment : billPaymentRepository.findByClientIdOrderByCreatedAtDesc(client.getId())) {
-                if (paidIn(payment, from, to)) {
-                    matched.add(payment);
-                }
-            }
-        }
-        matched.sort(Comparator.comparing(BillPayment::getClientPaidAt, Comparator.nullsLast(Comparator.reverseOrder())));
+        List<BillPayment> matched = owners.isEmpty()
+                ? List.of()
+                : billPaymentRepository.findByCorpIdInAndCorpPaymentOnBetween(owners.keySet(), from, to);
         Map<String, Bill> bills = billsById(matched);
         Map<String, Client> vendors = vendorsById(matched);
         List<SalesPaidBill> rows = matched.stream()
@@ -110,7 +111,12 @@ public class SalesPortfolioService {
     public CorporateSummary corporate(String salesUserId, String clientId) {
         Instant monthStart = LocalDate.now(IST).withDayOfMonth(1).atStartOfDay(IST).toInstant();
         Instant nextMonth = LocalDate.now(IST).withDayOfMonth(1).plusMonths(1).atStartOfDay(IST).toInstant();
-        return summarize(requireOwned(salesUserId, clientId), monthStart, nextMonth);
+        Client client = requireOwned(salesUserId, clientId);
+        return summarize(
+                client,
+                billPaymentRepository.findByClientIdOrderByCreatedAtDesc(client.getId()),
+                monthStart,
+                nextMonth);
     }
 
     @Transactional(readOnly = true)
@@ -149,9 +155,9 @@ public class SalesPortfolioService {
         return client;
     }
 
-    private CorporateSummary summarize(Client client, Instant monthStart, Instant nextMonth) {
+    private CorporateSummary summarize(Client client, List<BillPayment> payments, Instant monthStart, Instant nextMonth) {
         Tally tally = new Tally(monthStart, nextMonth);
-        for (BillPayment payment : billPaymentRepository.findByClientIdOrderByCreatedAtDesc(client.getId())) {
+        for (BillPayment payment : payments) {
             tally.add(payment);
         }
         return new CorporateSummary(
@@ -190,7 +196,7 @@ public class SalesPortfolioService {
         if (client.getStatus() != Client.ClientStatus.PENDING) {
             return "Active";
         }
-        ClientOnboarding onboarding = onboardingService.get(client.getId());
+        ClientOnboarding onboarding = ClientOnboarding.from(client);
         if (onboarding.getKycStatus() == ClientOnboarding.KycStatus.NOT_STARTED) {
             return client.getCorporateKind() == Client.CorporateKind.INDIVIDUAL ? "Details pending" : "Company pending";
         }

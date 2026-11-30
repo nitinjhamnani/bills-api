@@ -39,7 +39,7 @@ public class OnboardingController {
     @PreAuthorize("hasAnyRole('ORGANISATION_ADMIN','MAKER','CHECKER','VIEWER')")
     public java.util.List<OnboardingRow> list() {
         return clientService.listAll().stream()
-                .map(client -> OnboardingRow.from(client, onboardingService.get(client.getId())))
+                .map(client -> OnboardingRow.from(client, ClientOnboarding.from(client)))
                 .toList();
     }
 
@@ -116,7 +116,8 @@ public class OnboardingController {
     }
 
     private OnboardingRow row(String clientId) {
-        return OnboardingRow.from(clientService.getById(clientId), onboardingService.get(clientId));
+        Client client = clientService.getById(clientId);
+        return OnboardingRow.from(client, ClientOnboarding.from(client));
     }
 
     private static String requiredClient(AuthenticatedUser principal) {

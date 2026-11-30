@@ -11,6 +11,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import org.hibernate.annotations.ColumnTransformer;
+import org.hibernate.annotations.DynamicUpdate;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -20,6 +21,7 @@ import java.util.UUID;
 /** One provider response for a bill. Only an HTTP 200 response is stored. */
 @Entity
 @Table(name = "bill_fetch")
+@DynamicUpdate
 @Getter
 @Setter
 @NoArgsConstructor

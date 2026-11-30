@@ -10,6 +10,7 @@ import jakarta.persistence.Table;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.DynamicUpdate;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -17,6 +18,7 @@ import java.time.Instant;
 /** A vendor Paytrix onboards. Vendors settle bills and earn commission. */
 @Entity
 @Table(name = "vendor_details")
+@DynamicUpdate
 @Getter
 @Setter
 @NoArgsConstructor

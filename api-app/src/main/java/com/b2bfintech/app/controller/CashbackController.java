@@ -96,7 +96,7 @@ public class CashbackController {
                 skipped.add(new SkippedOperator(
                         operator.billerId(),
                         operator.name(),
-                        message == null || message.isBlank() ? "This rule could not be created" : message));
+                        message == null || message.isBlank() ? "This reward rule could not be created" : message));
             }
         }
         return new CreateManyResult(toDtos(created), skipped);

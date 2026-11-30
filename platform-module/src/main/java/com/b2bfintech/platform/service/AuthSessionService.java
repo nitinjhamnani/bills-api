@@ -209,8 +209,8 @@ public class AuthSessionService implements SessionValidator {
         }
 
         if (Duration.between(session.getLastSeenOn(), now).compareTo(TOUCH_PERSIST_INTERVAL) >= 0) {
+            sessionRepository.touchLastSeen(session.getSessionId(), now);
             session.setLastSeenOn(now);
-            sessionRepository.save(session);
         }
 
         ActiveSession active = new ActiveSession(
@@ -304,11 +304,7 @@ public class AuthSessionService implements SessionValidator {
         }
         Instant now = clock.instant();
         validationCache.remove(sessionId);
-        sessionRepository.findById(sessionId).ifPresent(session -> {
-            if (!session.isRevoked()) {
-                revokeRow(session, reason, now);
-            }
-        });
+        sessionRepository.revokeById(sessionId, now, reason);
     }
 
     @Transactional
@@ -325,40 +321,30 @@ public class AuthSessionService implements SessionValidator {
             return;
         }
         Instant now = clock.instant();
-        List<AuthSession> sessions = sessionRepository.findByClientIdAndRevokedOnIsNull(clientId);
-        for (AuthSession session : sessions) {
-            session.setRevokedOn(now);
-            session.setRevokedReason(reason);
-            validationCache.remove(session.getSessionId());
+        for (UUID sessionId : sessionRepository.findActiveSessionIdsByClientId(clientId)) {
+            validationCache.remove(sessionId);
         }
-        if (!sessions.isEmpty()) {
-            sessionRepository.saveAll(sessions);
-        }
+        sessionRepository.revokeActiveByClientId(clientId, now, reason);
     }
 
     private void revokeAllForUserInternal(String userId, String reason, Instant now) {
-        List<AuthSession> activeSessions = sessionRepository.findByUserIdAndRevokedOnIsNull(userId);
-        for (AuthSession existing : activeSessions) {
-            existing.setRevokedOn(now);
-            existing.setRevokedReason(reason);
-            validationCache.remove(existing.getSessionId());
+        for (UUID sessionId : sessionRepository.findActiveSessionIdsByUserId(userId)) {
+            validationCache.remove(sessionId);
         }
-        if (!activeSessions.isEmpty()) {
-            sessionRepository.saveAll(activeSessions);
-        }
+        sessionRepository.revokeActiveByUserId(userId, now, reason);
     }
 
     private void revokeRow(AuthSession session, String reason, Instant now) {
         session.setRevokedOn(now);
         session.setRevokedReason(reason);
-        sessionRepository.save(session);
+        sessionRepository.revokeById(session.getSessionId(), now, reason);
         validationCache.remove(session.getSessionId());
     }
 
     private boolean isClientAllowedToRemainSignedIn(String clientId) {
-        return clientRepository.findById(clientId)
-                .map(client -> client.getStatus() != Client.ClientStatus.SUSPENDED
-                        && client.getStatus() != Client.ClientStatus.TERMINATED)
+        return clientRepository.findAccountStatusById(clientId)
+                .map(status -> status != Client.ClientStatus.SUSPENDED
+                        && status != Client.ClientStatus.TERMINATED)
                 .orElse(false);
     }
 

@@ -3,6 +3,8 @@ package com.b2bfintech.organisation.service;
 import com.b2bfintech.common.exception.BadRequestException;
 import com.b2bfintech.organisation.entity.Client;
 import com.b2bfintech.organisation.entity.ClientOnboarding;
+import com.b2bfintech.organisation.repository.ClientRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -10,15 +12,24 @@ import org.springframework.transaction.annotation.Transactional;
 public class OnboardingService {
 
     private final ClientService clientService;
+    private final ClientRepository clientRepository;
 
-    public OnboardingService(ClientService clientService) {
+    @Autowired
+    public OnboardingService(ClientService clientService, ClientRepository clientRepository) {
         this.clientService = clientService;
+        this.clientRepository = clientRepository;
     }
 
+    public OnboardingService(ClientService clientService) {
+        this(clientService, null);
+    }
+
+    @Transactional(readOnly = true)
     public ClientOnboarding ensure(String clientId) {
         return get(clientId);
     }
 
+    @Transactional(readOnly = true)
     public ClientOnboarding get(String clientId) {
         return ClientOnboarding.from(clientService.getById(clientId));
     }
@@ -64,7 +75,11 @@ public class OnboardingService {
         if ("NOT_STARTED".equals(client.getAgreementStatus())) {
             client.setAgreementStatus("PENDING");
         }
-        client = clientService.save(client);
+        if (clientRepository != null) {
+            clientRepository.markKycComplete(clientId, client.getClientType());
+        } else {
+            client = clientService.save(client);
+        }
         return ClientOnboarding.from(client);
     }
 
@@ -81,10 +96,15 @@ public class OnboardingService {
         }
         client.setAgreementStatus("SIGNED");
         client.setAgreementSigned(true);
-        client = clientService.save(client);
+        if (clientRepository != null) {
+            clientRepository.markContractSigned(clientId, client.getClientType());
+        } else {
+            client = clientService.save(client);
+        }
         return ClientOnboarding.from(client);
     }
 
+    @Transactional(readOnly = true)
     public void assertCanActivate(String clientId) {
         ClientOnboarding onboarding = get(clientId);
         if (onboarding.getKycStatus() != ClientOnboarding.KycStatus.COMPLETE

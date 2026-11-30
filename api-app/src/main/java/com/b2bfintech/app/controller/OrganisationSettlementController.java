@@ -60,7 +60,7 @@ public class OrganisationSettlementController {
 
     @GetMapping("/verify")
     public List<BillDtos.BillPaymentDto> verifyQueue() {
-        return settlementService.awaitingVerification().stream().map(this::toDto).toList();
+        return toDtos(settlementService.awaitingVerification());
     }
 
     @PostMapping("/verify")
@@ -114,7 +114,7 @@ public class OrganisationSettlementController {
 
     @GetMapping("/reimburse")
     public List<BillDtos.BillPaymentDto> reimburseQueue() {
-        return settlementService.awaitingReimbursement().stream().map(this::toDto).toList();
+        return toDtos(settlementService.awaitingReimbursement());
     }
 
     @PostMapping("/reimburse")
@@ -160,12 +160,30 @@ public class OrganisationSettlementController {
                 request.reference(), request.mode(), principal);
     }
 
-    private BillDtos.BillPaymentDto toDto(BillPayment payment) {
-        Bill bill = billRepository.findById(payment.getBillId())
-                .orElseThrow(() -> new ResourceNotFoundException("Bill not found"));
-        String vendorName = payment.isWithVendor() ? payment.getBillAssignedToName() : null;
-        return BillDtos.BillPaymentDto.from(
-                payment, bill, categoryLabels.lookup(), false, false, id -> vendorName);
+    private List<BillDtos.BillPaymentDto> toDtos(List<BillPayment> payments) {
+        if (payments.isEmpty()) {
+            return List.of();
+        }
+        var names = categoryLabels.lookup();
+        var billIds = payments.stream()
+                .map(BillPayment::getBillId)
+                .filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
+        var billsById = billIds.isEmpty()
+                ? java.util.Map.<String, Bill>of()
+                : billRepository.findAllById(billIds).stream()
+                        .collect(java.util.stream.Collectors.toMap(
+                                Bill::getId, java.util.function.Function.identity(), (left, right) -> left));
+        return payments.stream()
+                .map(payment -> {
+                    Bill bill = billsById.get(payment.getBillId());
+                    if (bill == null) {
+                        throw new ResourceNotFoundException("Bill not found");
+                    }
+                    String vendorName = payment.isWithVendor() ? payment.getBillAssignedToName() : null;
+                    return BillDtos.BillPaymentDto.from(payment, bill, names, false, false, id -> vendorName);
+                })
+                .toList();
     }
 
     public record VerifyRequest(

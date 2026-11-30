@@ -10,12 +10,14 @@ import jakarta.persistence.Table;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.DynamicUpdate;
 
 import java.time.Instant;
 
 /** A corporate Paytrix onboards. Corporates create and pay bills. */
 @Entity
 @Table(name = "corp_details")
+@DynamicUpdate
 @Getter
 @Setter
 @NoArgsConstructor

@@ -27,6 +27,9 @@ final class PlatformTransactionLabels {
         if ("COMMISSION".equals(category)) {
             return "Commission received";
         }
+        if ("CASHBACK".equals(category)) {
+            return type == PlatformTransaction.Type.DEBIT ? "Rewards added to the bill wallet" : "Rewards reversal";
+        }
         String label = category == null || category.isBlank()
                 ? "Bill"
                 : Character.toUpperCase(category.charAt(0)) + category.substring(1).toLowerCase().replace('_', ' ');

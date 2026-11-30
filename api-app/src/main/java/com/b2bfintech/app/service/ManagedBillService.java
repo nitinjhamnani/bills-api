@@ -153,8 +153,7 @@ public class ManagedBillService {
         }
     }
 
-    /** Manual "Retry fetch" from the Managed Bills screen - same fetch/resolve path as creation. */
-    @Transactional
+    /** Manual "Retry fetch" from the Managed Bills screen - same fetch/resolve path as creation, with HTTP outside DB tx. */
     public Bill retryFetch(String clientId, String billId) {
         clientAccountGuard.requireActiveCorporate(clientId);
         Bill bill = getOwnedBill(clientId, billId);
@@ -165,11 +164,13 @@ public class ManagedBillService {
     public Bill configureAutomation(String clientId, String billId, boolean autoFetchEnabled, boolean autoPayEnabled) {
         clientAccountGuard.requireActiveCorporate(clientId);
         Bill bill = getOwnedBill(clientId, billId);
+        billRepository.updateAutomation(billId, clientId, autoFetchEnabled, autoPayEnabled);
         bill.setAutoFetchEnabled(autoFetchEnabled);
         bill.setAutoPayEnabled(autoPayEnabled);
-        return billRepository.save(bill);
+        return bill;
     }
 
+    @Transactional(readOnly = true)
     public Bill getOwnedBill(String clientId, String billId) {
         Bill bill = billRepository.findById(billId)
                 .orElseThrow(() -> new ResourceNotFoundException("Bill not found"));

@@ -9,6 +9,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -40,6 +41,7 @@ public class SlaEscalationJob {
     }
 
     @Scheduled(fixedDelayString = "${app.billing.sla.check-interval-ms:600000}", initialDelayString = "${app.billing.worker.initial-delay-ms:15000}")
+    @Transactional(readOnly = true)
     public void checkForStuckBills() {
         Instant threshold = Instant.now().minus(thresholdMinutes, ChronoUnit.MINUTES);
         try {
