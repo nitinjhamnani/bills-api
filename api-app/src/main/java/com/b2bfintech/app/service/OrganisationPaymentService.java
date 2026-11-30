@@ -27,6 +27,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -221,10 +222,21 @@ public class OrganisationPaymentService {
         activityLogService.log(payment.getBillId(), payment.getId(), BillPaymentLog.EventType.ORG_PAID,
                 clip(activityNote, 255), actor.phoneNumber());
         Bill bill = billRepository.findById(payment.getBillId()).orElse(null);
+        scheduleNextFetch(bill, fetch);
         walletService.recordBillerPayment(
                 payment.getCorpId(), payment.getBillAmount(), actor.userId(), billerNote(bill, payment));
         MoneyActionLog.record("mark_paid", actor.userId(), payment.getId().toString());
         return payment;
+    }
+
+    private void scheduleNextFetch(Bill bill, BillFetch fetch) {
+        if (bill == null) {
+            return;
+        }
+        LocalDate today = LocalDate.now(BillFetchCycle.INDIA);
+        LocalDate generated = fetch == null ? null : fetch.getBillGeneratedDate();
+        LocalDate due = fetch == null ? null : fetch.getBillDueDate();
+        billRepository.updateNextFetchOn(bill.getId(), BillFetchCycle.nextCycle(generated, due, today));
     }
 
     /** The balance shown before Direct Pay. A failed lookup stays non-readable and is not thrown. */

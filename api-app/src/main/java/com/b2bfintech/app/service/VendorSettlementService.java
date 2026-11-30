@@ -181,9 +181,20 @@ public class VendorSettlementService {
             vendorPaymentRepository.save(vendorPayment);
         }
 
+        scheduleNextFetch(bill, fetch);
         activityLogService.log(payment.getBillId(), payment.getId(), BillPaymentLog.EventType.BBPS_VERIFIED, note, actor.phoneNumber());
         MoneyActionLog.record("verify", actor.userId(), payment.getId().toString());
         return new VerifyOutcome(payment.getId(), true, note);
+    }
+
+    private void scheduleNextFetch(Bill bill, BillFetch fetch) {
+        if (bill == null) {
+            return;
+        }
+        LocalDate today = LocalDate.now(BillFetchCycle.INDIA);
+        LocalDate generated = fetch == null ? null : fetch.getBillGeneratedDate();
+        LocalDate due = fetch == null ? null : fetch.getBillDueDate();
+        billRepository.updateNextFetchOn(bill.getId(), BillFetchCycle.nextCycle(generated, due, today));
     }
 
     /** Fetches the bill from the provider outside any DB transaction, then logs the check result. */

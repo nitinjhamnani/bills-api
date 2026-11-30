@@ -139,6 +139,36 @@ public interface BillFetchRepository extends JpaRepository<BillFetch, UUID> {
         return markSettledPaid(fetchId, BillFetch.BillStatus.PAID, BillFetch.PaymentStatus.PAID);
     }
 
+    /** An unpaid fetch with no bill payment, closed because a later cycle replaced it. */
+    @Modifying(flushAutomatically = true)
+    @Query("""
+            update BillFetch f
+               set f.billStatus = :unsettledBill,
+                   f.billPaymentStatus = :unsettledPayment
+             where f.billFetchId = :fetchId
+               and f.fetchStatus = :success
+               and f.billPaymentStatus = :pending
+               and f.billAmount > 0
+               and not exists (
+                    select p.id from BillPayment p
+                    where p.billFetch.billFetchId = :fetchId)
+            """)
+    int markUnsettled(
+            @Param("fetchId") UUID fetchId,
+            @Param("unsettledBill") BillFetch.BillStatus unsettledBill,
+            @Param("unsettledPayment") BillFetch.PaymentStatus unsettledPayment,
+            @Param("success") BillFetch.FetchStatus success,
+            @Param("pending") BillFetch.PaymentStatus pending);
+
+    default int markUnsettled(UUID fetchId) {
+        return markUnsettled(
+                fetchId,
+                BillFetch.BillStatus.UNSETTLED,
+                BillFetch.PaymentStatus.UNSETTLED,
+                BillFetch.FetchStatus.SUCCESS,
+                BillFetch.PaymentStatus.PENDING);
+    }
+
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query("delete from BillFetch f where f.billId in :billIds")
     int deleteByBillIdIn(@Param("billIds") Collection<String> billIds);

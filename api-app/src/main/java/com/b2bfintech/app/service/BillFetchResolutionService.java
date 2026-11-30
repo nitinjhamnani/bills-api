@@ -44,6 +44,7 @@ public class BillFetchResolutionService {
     private final BillingProvider billingProvider;
     private final BillActivityLogService activityLogService;
     private final CategoryOperatorRepository operatorRepository;
+    private final BillGenerationDayService generationDays;
     private final ObjectMapper objectMapper;
     private final ObjectProvider<ClientPaymentService> clientPaymentServiceProvider;
     private final TransactionTemplate txTemplate;
@@ -53,7 +54,8 @@ public class BillFetchResolutionService {
     public BillFetchResolutionService(
             BillRepository billRepository, BillFetchRepository billFetchRepository,
             BillingProvider billingProvider, BillActivityLogService activityLogService,
-            CategoryOperatorRepository operatorRepository, ObjectMapper objectMapper,
+            CategoryOperatorRepository operatorRepository, BillGenerationDayService generationDays,
+            ObjectMapper objectMapper,
             ObjectProvider<ClientPaymentService> clientPaymentServiceProvider,
             PlatformTransactionManager transactionManager) {
         this.billRepository = billRepository;
@@ -61,6 +63,7 @@ public class BillFetchResolutionService {
         this.billingProvider = billingProvider;
         this.activityLogService = activityLogService;
         this.operatorRepository = operatorRepository;
+        this.generationDays = generationDays;
         this.objectMapper = objectMapper;
         this.clientPaymentServiceProvider = clientPaymentServiceProvider;
         if (transactionManager != null) {
@@ -106,15 +109,57 @@ public class BillFetchResolutionService {
         try {
             BbpsProvider.BillFetchCommand command = commandFor(bill);
             if (command == null) {
+                remember(bill, LocalDate.now(BillFetchCycle.INDIA).plusDays(1));
                 return bill;
             }
             MDC.put("billId", bill.getId());
             BillingProvider.HttpBillFetch http = billingProvider.fetchBillHttp(command);
             if (http.statusCode() != 200) {
                 log.info("Bill {} fetch returned HTTP {} and was not stored", bill.getId(), http.statusCode());
+                remember(bill, LocalDate.now(BillFetchCycle.INDIA).plusDays(1));
                 return bill;
             }
             return storeFetch(bill, http.body());
+        } finally {
+            MDC.remove("billId");
+        }
+    }
+
+    /**
+     * One scheduled attempt. A bill still inside its cycle is not sent to the provider.
+     * The same bill date does not create a second fetch row.
+     */
+    public void autoFetch(Bill bill, LocalDate today) {
+        LocalDate hold = BillFetchCycle.holdUntil(bill.getLatestFetch(), today);
+        if (hold != null && hold.isAfter(today)) {
+            remember(bill, hold);
+            return;
+        }
+        try {
+            BbpsProvider.BillFetchCommand command = commandFor(bill);
+            if (command == null) {
+                remember(bill, today.plusDays(1));
+                return;
+            }
+            MDC.put("billId", bill.getId());
+            BillingProvider.HttpBillFetch http = billingProvider.fetchBillHttp(command);
+            if (http.statusCode() != 200) {
+                log.info("Bill {} fetch returned HTTP {} and was not stored", bill.getId(), http.statusCode());
+                remember(bill, today.plusDays(1));
+                return;
+            }
+            try {
+                BillingProvider.FetchedBill fetched = BranchXMapper.bill(
+                        objectMapper.readTree(http.body() == null ? "" : http.body()));
+                if (BillFetchCycle.sameCycle(bill.getLatestFetch(), dateOrNull(fetched.billDate()))) {
+                    remember(bill, today.plusMonths(1));
+                    return;
+                }
+            } catch (BillFetchFailedException | JsonProcessingException ex) {
+                storeFetch(bill, http.body());
+                return;
+            }
+            storeFetch(bill, http.body());
         } finally {
             MDC.remove("billId");
         }
@@ -177,14 +222,25 @@ public class BillFetchResolutionService {
             fetch.setFetchRemarks(due
                     ? "Fetched Successfully"
                     : "The biller reports this period is already paid");
+            LocalDate today = LocalDate.now(BillFetchCycle.INDIA);
+            LocalDate generated = dateOrNull(fetched.billDate());
+            BillFetch previous = bill.getLatestFetch();
+            boolean replace = BillFetchCycle.replacesUnpaid(previous, due, generated);
             BillFetch savedFetch = inTx(() -> {
+                if (replace && previous.getBillFetchId() != null) {
+                    billFetchRepository.markUnsettled(previous.getBillFetchId());
+                }
                 BillFetch persisted = billFetchRepository.save(fetch);
                 billRepository.updateLatestFetch(bill.getId(), persisted, bill.getOperatorId());
                 bill.setLatestFetch(persisted);
+                remember(bill, due
+                        ? BillFetchCycle.nextCycle(generated, dateOrNull(fetched.dueDate()), today)
+                        : today.plusDays(1));
                 activityLogService.log(bill.getId(), null, BillPaymentLog.EventType.FETCH_SUCCESS,
                         due ? "Fetched - due Rs." + fetched.amount() : "The biller reports this period is already paid", null);
                 return persisted;
             });
+            generationDays.record(bill, generated);
             if (due && bill.isAutoPayEnabled() && bill.getSourceType() == Bill.SourceType.CORP) {
                 ClientPaymentService paymentService = clientPaymentServiceProvider.getIfAvailable();
                 if (paymentService != null) {
@@ -211,6 +267,9 @@ public class BillFetchResolutionService {
                 BillFetch persisted = billFetchRepository.save(fetch);
                 billRepository.updateLatestFetch(bill.getId(), persisted, bill.getOperatorId());
                 bill.setLatestFetch(persisted);
+                if (!permanent) {
+                    remember(bill, LocalDate.now(BillFetchCycle.INDIA).plusDays(1));
+                }
                 activityLogService.log(
                         bill.getId(),
                         null,
@@ -221,6 +280,19 @@ public class BillFetchResolutionService {
             });
         }
         return bill;
+    }
+
+    /** Moves a failed automatic attempt to the next India day so the run does not retry it immediately. */
+    public void defer(Bill bill, LocalDate day) {
+        remember(bill, day);
+    }
+
+    private void remember(Bill bill, LocalDate day) {
+        inTx(() -> {
+            billRepository.updateNextFetchOn(bill.getId(), day);
+            return null;
+        });
+        bill.setNextFetchOn(day);
     }
 
     private <T> T inTx(Supplier<T> action) {

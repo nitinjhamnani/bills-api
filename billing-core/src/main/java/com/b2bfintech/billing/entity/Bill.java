@@ -18,6 +18,7 @@ import org.hibernate.annotations.DynamicUpdate;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.UUID;
 
 /**
@@ -84,6 +85,10 @@ public class Bill {
 
     @Column(name = "auto_pay_enabled", nullable = false)
     private boolean autoPayEnabled = false;
+
+    /** The next India-time day the scheduled fetch may call the provider. */
+    @Column(name = "next_fetch_on")
+    private LocalDate nextFetchOn;
 
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
@@ -193,7 +198,7 @@ public class Bill {
             case DUE -> BillStatus.DUE;
             case PAID -> BillStatus.PAID;
             case FAILED -> BillStatus.FAILED;
-            case PENDING -> BillStatus.PROCESSING;
+            case PENDING, UNSETTLED -> BillStatus.PROCESSING;
         };
     }
 

@@ -76,11 +76,11 @@ public class BillFetch {
     private String fetchSnapshotJson;
 
     public enum BillStatus {
-        DUE, PENDING, PAID, FAILED
+        DUE, PENDING, PAID, FAILED, UNSETTLED
     }
 
     public enum PaymentStatus {
-        PENDING, PAID
+        PENDING, PAID, UNSETTLED
     }
 
     public enum FetchStatus {

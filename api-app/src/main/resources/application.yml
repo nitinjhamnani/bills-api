@@ -76,6 +76,7 @@ app:
       read-timeout-ms: ${BRANCHX_READ_TIMEOUT_MS:25000}
     auto-fetch:
       enabled: ${BILLING_AUTO_FETCH_ENABLED:false}
+      cron: ${BILLING_AUTO_FETCH_CRON:0 0 2 * * *}
     # Plain QuickPay listings. The Fetch and Pay operator for the same biller stays available.
     excluded-operator-ids:
       - ATPOST000NAT01

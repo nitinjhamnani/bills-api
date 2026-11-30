@@ -2,6 +2,7 @@ package com.b2bfintech.billing.repository;
 
 import com.b2bfintech.billing.entity.Bill;
 import com.b2bfintech.billing.entity.BillFetch;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
@@ -9,6 +10,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -176,6 +178,29 @@ public interface BillRepository extends JpaRepository<Bill, String> {
             @Param("billId") String billId,
             @Param("latestFetch") BillFetch latestFetch,
             @Param("operatorId") String operatorId);
+
+    @Modifying(flushAutomatically = true)
+    @Query("update Bill b set b.nextFetchOn = :nextFetchOn where b.billId = :billId")
+    int updateNextFetchOn(@Param("billId") String billId, @Param("nextFetchOn") LocalDate nextFetchOn);
+
+    /**
+     * Autofetch is on and the next fetch day has arrived. A permanently failed latest fetch stays out.
+     * A null next day sorts first so a bill that has never been scheduled is not left behind.
+     */
+    @Query("""
+            select b.billId from Bill b
+            where b.autoFetchEnabled = true
+              and (b.nextFetchOn is null or b.nextFetchOn <= :today)
+              and (b.latestFetch is null
+                   or b.latestFetch.billStatus <> :permanentBill
+                   or b.latestFetch.fetchStatus <> :failedFetch)
+            order by b.nextFetchOn asc
+            """)
+    List<String> findReadyForAutoFetch(
+            @Param("today") LocalDate today,
+            @Param("permanentBill") BillFetch.BillStatus permanentBill,
+            @Param("failedFetch") BillFetch.FetchStatus failedFetch,
+            Pageable pageable);
 
     @Modifying(flushAutomatically = true)
     @Query("update Bill b set b.operatorId = :operatorId where b.billId = :billId and (b.operatorId is null or b.operatorId = '')")
