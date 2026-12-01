@@ -29,9 +29,6 @@ public interface BillPaymentRepository extends JpaRepository<BillPayment, UUID> 
     @EntityGraph(attributePaths = "billFetch")
     Optional<BillPayment> findByBillFetchBillFetchId(UUID billFetchId);
 
-    @Query("select p from BillPayment p join fetch p.billFetch order by p.corpPaymentOn desc")
-    List<BillPayment> findAllNewestFirst();
-
     @Query("""
             select p from BillPayment p
             join fetch p.billFetch
@@ -205,76 +202,6 @@ public interface BillPaymentRepository extends JpaRepository<BillPayment, UUID> 
 
     default List<BillPayment> findByClientIdAndCreatedAtBetweenOrderByCreatedAtDesc(String corpId, Instant from, Instant to) {
         return findByClientIdAndClientPaidAtBetweenOrderByClientPaidAtDesc(corpId, from, to);
-    }
-
-    @Query("""
-            select p from BillPayment p
-            join fetch p.billFetch
-            where (p.billAssignedTo = :vendor and p.verified = false and p.billPaidOn is null)
-               or (p.billAssignedTo = :org and p.billPaidOn is null and p.billAssignedToStatus = :pending)
-            order by p.corpPaymentOn desc
-            """)
-    List<BillPayment> findOrgPendingNewestFirst(
-            @Param("org") BillPayment.AssignedTo org,
-            @Param("vendor") BillPayment.AssignedTo vendor,
-            @Param("pending") BillPayment.AssignedStatus pending);
-
-    @Query("""
-            select p from BillPayment p
-            join fetch p.billFetch
-            where (p.billAssignedTo = :vendor and p.verified = false and p.billPaidOn is not null)
-               or (p.billAssignedTo = :org and p.billPaidOn is null and p.billAssignedToStatus = :inProgress)
-            order by p.corpPaymentOn desc
-            """)
-    List<BillPayment> findOrgInProcessNewestFirst(
-            @Param("org") BillPayment.AssignedTo org,
-            @Param("vendor") BillPayment.AssignedTo vendor,
-            @Param("inProgress") BillPayment.AssignedStatus inProgress);
-
-    @Query("""
-            select p from BillPayment p
-            join fetch p.billFetch
-            where (p.billAssignedTo = :vendor and p.verified = true)
-               or (p.billAssignedTo = :org and p.billPaidOn is not null)
-            order by p.corpPaymentOn desc
-            """)
-    List<BillPayment> findOrgPaidNewestFirst(
-            @Param("org") BillPayment.AssignedTo org,
-            @Param("vendor") BillPayment.AssignedTo vendor);
-
-    @Query("""
-            select p from BillPayment p
-            join fetch p.billFetch
-            where (p.billAssignedTo = :vendor and p.verified = false)
-               or (p.billAssignedTo = :org and p.billPaidOn is null)
-            order by p.corpPaymentOn desc
-            """)
-    List<BillPayment> findUnsettledNewestFirst(
-            @Param("org") BillPayment.AssignedTo org,
-            @Param("vendor") BillPayment.AssignedTo vendor);
-
-    default List<BillPayment> findByOrgStatusInOrderByCreatedAtDesc(Collection<BillPayment.OrgStatus> statuses) {
-        if (statuses == null || statuses.isEmpty()) {
-            return List.of();
-        }
-        Set<BillPayment.OrgStatus> wanted = EnumSet.copyOf(statuses);
-        if (wanted.size() == 3) {
-            return findAllNewestFirst();
-        }
-        if (wanted.equals(EnumSet.of(BillPayment.OrgStatus.PENDING, BillPayment.OrgStatus.IN_PROCESS))) {
-            return findUnsettledNewestFirst(BillPayment.AssignedTo.ORG, BillPayment.AssignedTo.VENDOR);
-        }
-        if (wanted.size() == 1) {
-            BillPayment.OrgStatus only = wanted.iterator().next();
-            return switch (only) {
-                case PENDING -> findOrgPendingNewestFirst(
-                        BillPayment.AssignedTo.ORG, BillPayment.AssignedTo.VENDOR, BillPayment.AssignedStatus.PENDING);
-                case IN_PROCESS -> findOrgInProcessNewestFirst(
-                        BillPayment.AssignedTo.ORG, BillPayment.AssignedTo.VENDOR, BillPayment.AssignedStatus.IN_PROGRESS);
-                case PAID -> findOrgPaidNewestFirst(BillPayment.AssignedTo.ORG, BillPayment.AssignedTo.VENDOR);
-            };
-        }
-        return findAllNewestFirst().stream().filter(p -> wanted.contains(p.getOrgStatus())).toList();
     }
 
     default List<BillPayment> findByAssignedVendorClientIdAndOrgStatusInOrderByAssignedAtDesc(
