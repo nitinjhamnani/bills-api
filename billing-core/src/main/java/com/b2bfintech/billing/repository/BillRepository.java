@@ -157,7 +157,8 @@ public interface BillRepository extends JpaRepository<Bill, String> {
     @Query("""
             update Bill b
                set b.autoFetchEnabled = :autoFetch,
-                   b.autoPayEnabled = :autoPay
+                   b.autoPayEnabled = :autoPay,
+                   b.autoPayEnabledBy = :autoPayEnabledBy
              where b.billId = :billId
                and b.sourceId = :sourceId
             """)
@@ -165,7 +166,12 @@ public interface BillRepository extends JpaRepository<Bill, String> {
             @Param("billId") String billId,
             @Param("sourceId") String sourceId,
             @Param("autoFetch") boolean autoFetch,
-            @Param("autoPay") boolean autoPay);
+            @Param("autoPay") boolean autoPay,
+            @Param("autoPayEnabledBy") String autoPayEnabledBy);
+
+    default int updateAutomation(String billId, String sourceId, boolean autoFetch, boolean autoPay) {
+        return updateAutomation(billId, sourceId, autoFetch, autoPay, null);
+    }
 
     @Modifying(flushAutomatically = true)
     @Query("""
@@ -183,9 +189,22 @@ public interface BillRepository extends JpaRepository<Bill, String> {
     @Query("update Bill b set b.nextFetchOn = :nextFetchOn where b.billId = :billId")
     int updateNextFetchOn(@Param("billId") String billId, @Param("nextFetchOn") LocalDate nextFetchOn);
 
+    @Modifying(flushAutomatically = true)
+    @Query("""
+            update Bill b
+               set b.nextFetchOn = :deferUntil
+             where b.billId = :billId
+               and b.autoFetchEnabled = true
+               and (b.nextFetchOn is null or b.nextFetchOn <= :today)
+            """)
+    int claimForAutoFetch(
+            @Param("billId") String billId,
+            @Param("today") LocalDate today,
+            @Param("deferUntil") LocalDate deferUntil);
+
     /**
      * Autofetch is on and the next fetch day has arrived. A permanently failed latest fetch stays out.
-     * A null next day sorts first so a bill that has never been scheduled is not left behind.
+     * Explicit {@code nulls first} ensures never-scheduled bills sort ahead of dated bills on PostgreSQL.
      */
     @Query("""
             select b.billId from Bill b
@@ -194,7 +213,7 @@ public interface BillRepository extends JpaRepository<Bill, String> {
               and (b.latestFetch is null
                    or b.latestFetch.billStatus <> :permanentBill
                    or b.latestFetch.fetchStatus <> :failedFetch)
-            order by b.nextFetchOn asc
+            order by b.nextFetchOn asc nulls first, b.billId asc
             """)
     List<String> findReadyForAutoFetch(
             @Param("today") LocalDate today,

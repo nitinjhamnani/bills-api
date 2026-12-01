@@ -3,6 +3,7 @@ package com.b2bfintech.app.service;
 import com.b2bfintech.billing.entity.Bill;
 import com.b2bfintech.billing.entity.BillGenerationDay;
 import com.b2bfintech.billing.repository.BillGenerationDayRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -20,11 +21,16 @@ public class BillGenerationDayService {
     private final BillGenerationDayRepository repository;
     private final TransactionTemplate newTransaction;
 
+    @Autowired
     public BillGenerationDayService(BillGenerationDayRepository repository, PlatformTransactionManager transactionManager) {
         this.repository = repository;
-        TransactionTemplate template = new TransactionTemplate(transactionManager);
-        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-        this.newTransaction = template;
+        if (transactionManager != null) {
+            TransactionTemplate template = new TransactionTemplate(transactionManager);
+            template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.newTransaction = template;
+        } else {
+            this.newTransaction = null;
+        }
     }
 
     /** Stores the day when this category and operator has not been seen on it before. */
@@ -32,10 +38,11 @@ public class BillGenerationDayService {
         if (bill == null || generated == null || bill.getCategoryId() == null) {
             return;
         }
-        String operatorId = bill.getOperatorId();
-        if (operatorId == null || operatorId.isBlank()) {
+        String rawOperatorId = bill.getOperatorId();
+        if (rawOperatorId == null || rawOperatorId.isBlank()) {
             return;
         }
+        String operatorId = rawOperatorId.trim();
         int dayNumber = generated.getDayOfMonth();
         String dayName = dayName(generated);
         if (repository.existsByCategoryIdAndOperatorIdAndDayNumberAndDayName(
@@ -44,15 +51,19 @@ public class BillGenerationDayService {
         }
         BillGenerationDay row = new BillGenerationDay();
         row.setCategoryId(bill.getCategoryId());
-        row.setCategoryName(bill.getCategoryName());
+        row.setCategoryName(bill.getCategoryName() == null ? "" : bill.getCategoryName().trim());
         row.setOperatorId(operatorId);
-        row.setOperatorName(bill.getOperatorName());
+        row.setOperatorName(bill.getOperatorName() == null ? operatorId : bill.getOperatorName().trim());
         row.setDayNumber(dayNumber);
         row.setDayName(dayName);
         try {
-            newTransaction.executeWithoutResult(status -> repository.saveAndFlush(row));
+            if (newTransaction != null) {
+                newTransaction.executeWithoutResult(status -> repository.saveAndFlush(row));
+            } else {
+                repository.saveAndFlush(row);
+            }
         } catch (DataIntegrityViolationException ex) {
-            // Another fetch stored this category, operator, and day first.
+            // Another concurrent fetch stored this category, operator, and day first.
         }
     }
 

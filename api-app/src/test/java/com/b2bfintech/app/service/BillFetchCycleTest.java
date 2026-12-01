@@ -24,9 +24,24 @@ class BillFetchCycleTest {
     }
 
     @Test
+    void floorsHistoricalOrOverdueGeneratedDateToTomorrowSoItDoesNotRepollSameDay() {
+        assertEquals(TODAY.plusDays(1), BillFetchCycle.nextCycle(LocalDate.of(2026, 10, 15), LocalDate.of(2026, 10, 25), TODAY));
+        assertEquals(TODAY.plusDays(1), BillFetchCycle.nextCycle(null, LocalDate.of(2026, 11, 29), TODAY));
+    }
+
+    @Test
     void usesTheDueDateOnlyWhenTheGeneratedDateIsMissing() {
         assertEquals(LocalDate.of(2026, 12, 1), BillFetchCycle.nextCycle(null, LocalDate.of(2026, 11, 30), TODAY));
         assertEquals(TODAY.plusDays(1), BillFetchCycle.nextCycle(null, null, TODAY));
+    }
+
+    @Test
+    void sameCycleChecksTomorrowWhenBillerIsLateRollingOverMonthInsteadOfSkippingCycle() {
+        LocalDate dec16 = LocalDate.of(2026, 12, 16);
+        LocalDate nov16 = LocalDate.of(2026, 11, 16);
+
+        assertEquals(dec16, BillFetchCycle.nextLookForSameCycle(nov16, LocalDate.of(2026, 11, 20)));
+        assertEquals(LocalDate.of(2026, 12, 17), BillFetchCycle.nextLookForSameCycle(nov16, dec16));
     }
 
     @Test

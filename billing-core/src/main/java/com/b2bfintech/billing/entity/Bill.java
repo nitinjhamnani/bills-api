@@ -86,6 +86,9 @@ public class Bill {
     @Column(name = "auto_pay_enabled", nullable = false)
     private boolean autoPayEnabled = false;
 
+    @Column(name = "auto_pay_enabled_by", length = 6)
+    private String autoPayEnabledBy;
+
     /** The next India-time day the scheduled fetch may call the provider. */
     @Column(name = "next_fetch_on")
     private LocalDate nextFetchOn;

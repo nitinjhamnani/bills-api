@@ -249,7 +249,7 @@ public class ManagedBillController {
             autoPayEnabled = current.isAutoPayEnabled();
         }
         return toDto(managedBillService.configureAutomation(
-                clientId, billId, request.autoFetchEnabled(), autoPayEnabled));
+                clientId, billId, request.autoFetchEnabled(), autoPayEnabled, principal.userId()));
     }
 
     private BillDtos.ManagedBillDto toDto(Bill bill) {

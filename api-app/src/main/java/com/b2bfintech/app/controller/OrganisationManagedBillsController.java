@@ -1,6 +1,7 @@
 package com.b2bfintech.app.controller;
 
 import com.b2bfintech.app.service.BillActivityLogService;
+import com.b2bfintech.app.service.BillAutoFetchJob;
 import com.b2bfintech.billing.entity.Bill;
 import com.b2bfintech.billing.entity.BillFetch;
 import com.b2bfintech.billing.entity.BillPayment;
@@ -13,9 +14,11 @@ import com.b2bfintech.organisation.repository.AppUserRepository;
 import com.b2bfintech.organisation.repository.BranchRepository;
 import com.b2bfintech.organisation.repository.ClientRepository;
 import com.b2bfintech.app.service.CategoryLabels;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -43,6 +46,29 @@ public class OrganisationManagedBillsController {
     private final CategoryLabels categoryLabels;
     private final BranchRepository branchRepository;
     private final AppUserRepository appUserRepository;
+    private final BillAutoFetchJob billAutoFetchJob;
+
+    @Autowired
+    public OrganisationManagedBillsController(
+            BillRepository billRepository,
+            BillFetchRepository billFetchRepository,
+            BillPaymentRepository billPaymentRepository,
+            ClientRepository clientRepository,
+            BillActivityLogService activityLogService,
+            CategoryLabels categoryLabels,
+            BranchRepository branchRepository,
+            AppUserRepository appUserRepository,
+            BillAutoFetchJob billAutoFetchJob) {
+        this.billRepository = billRepository;
+        this.billFetchRepository = billFetchRepository;
+        this.billPaymentRepository = billPaymentRepository;
+        this.clientRepository = clientRepository;
+        this.activityLogService = activityLogService;
+        this.categoryLabels = categoryLabels;
+        this.branchRepository = branchRepository;
+        this.appUserRepository = appUserRepository;
+        this.billAutoFetchJob = billAutoFetchJob;
+    }
 
     public OrganisationManagedBillsController(
             BillRepository billRepository,
@@ -53,14 +79,15 @@ public class OrganisationManagedBillsController {
             CategoryLabels categoryLabels,
             BranchRepository branchRepository,
             AppUserRepository appUserRepository) {
-        this.billRepository = billRepository;
-        this.billFetchRepository = billFetchRepository;
-        this.billPaymentRepository = billPaymentRepository;
-        this.clientRepository = clientRepository;
-        this.activityLogService = activityLogService;
-        this.categoryLabels = categoryLabels;
-        this.branchRepository = branchRepository;
-        this.appUserRepository = appUserRepository;
+        this(billRepository, billFetchRepository, billPaymentRepository, clientRepository,
+                activityLogService, categoryLabels, branchRepository, appUserRepository, null);
+    }
+
+    /** Triggers one multi-instance-safe daily auto-fetch sweep (for Cloud Scheduler or Org Admin). */
+    @PostMapping("/auto-fetch/run")
+    @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
+    public BillAutoFetchJob.RunSummary triggerAutoFetch() {
+        return billAutoFetchJob.runNow();
     }
 
     /** Every client's managed bills, or just one client's if {@code clientId} is given. */

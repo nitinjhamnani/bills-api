@@ -76,6 +76,16 @@ public class BillFetchResolutionService {
         }
     }
 
+    public BillFetchResolutionService(
+            BillRepository billRepository, BillFetchRepository billFetchRepository,
+            BillingProvider billingProvider, BillActivityLogService activityLogService,
+            CategoryOperatorRepository operatorRepository, ObjectMapper objectMapper,
+            ObjectProvider<ClientPaymentService> clientPaymentServiceProvider,
+            PlatformTransactionManager transactionManager) {
+        this(billRepository, billFetchRepository, billingProvider, activityLogService,
+                operatorRepository, null, objectMapper, clientPaymentServiceProvider, transactionManager);
+    }
+
     /** Reads the current due bill and does not save it. Settlement uses this so a check cannot open a new cycle. */
     public BillingProvider.FetchedBill fetchCurrent(Bill bill) {
         return billingProvider.fetchBill(commandOrThrow(bill));
@@ -126,8 +136,34 @@ public class BillFetchResolutionService {
     }
 
     /**
+     * Atomically claims {@code bill} for today's scheduled run by parking {@code next_fetch_on = tomorrow}
+     * before any network call. Returns {@code false} if another instance already claimed or updated it.
+     */
+    public boolean claimForAutoFetch(Bill bill, LocalDate today) {
+        LocalDate tomorrow = today.plusDays(1);
+        int updated = inTx(() -> billRepository.claimForAutoFetch(bill.getId(), today, tomorrow));
+        if (updated == 1) {
+            bill.setNextFetchOn(tomorrow);
+            return true;
+        }
+        return false;
+    }
+
+    /** Disables both auto-fetch and auto-pay when the owning corporate has been terminated. */
+    public void disableAutomationForTerminated(Bill bill) {
+        inTx(() -> {
+            billRepository.updateAutomation(bill.getId(), bill.getClientId(), false, false, null);
+            return null;
+        });
+        bill.setAutoFetchEnabled(false);
+        bill.setAutoPayEnabled(false);
+        bill.setAutoPayEnabledBy(null);
+    }
+
+    /**
      * One scheduled attempt. A bill still inside its cycle is not sent to the provider.
-     * The same bill date does not create a second fetch row.
+     * The same bill date does not create a second fetch row, and if the biller is a day late
+     * generating the new month's bill, checks again tomorrow instead of skipping a month.
      */
     public void autoFetch(Bill bill, LocalDate today) {
         LocalDate hold = BillFetchCycle.holdUntil(bill.getLatestFetch(), today);
@@ -151,8 +187,9 @@ public class BillFetchResolutionService {
             try {
                 BillingProvider.FetchedBill fetched = BranchXMapper.bill(
                         objectMapper.readTree(http.body() == null ? "" : http.body()));
-                if (BillFetchCycle.sameCycle(bill.getLatestFetch(), dateOrNull(fetched.billDate()))) {
-                    remember(bill, today.plusMonths(1));
+                LocalDate generated = dateOrNull(fetched.billDate());
+                if (BillFetchCycle.sameCycle(bill.getLatestFetch(), generated)) {
+                    remember(bill, BillFetchCycle.nextLookForSameCycle(generated, today));
                     return;
                 }
             } catch (BillFetchFailedException | JsonProcessingException ex) {
@@ -211,10 +248,12 @@ public class BillFetchResolutionService {
         try {
             BillingProvider.FetchedBill fetched = BranchXMapper.bill(objectMapper.readTree(body == null ? "" : body));
             boolean due = fetched.amount() != null && fetched.amount().signum() > 0;
+            LocalDate generated = dateOrNull(fetched.billDate());
+            LocalDate dueDate = dateOrNull(fetched.dueDate());
             fetch.setBillAmount(fetched.amount());
             fetch.setBillCycle(blankToNull(fetched.billPeriod()));
-            fetch.setBillDueDate(dateOrNull(fetched.dueDate()));
-            fetch.setBillGeneratedDate(dateOrNull(fetched.billDate()));
+            fetch.setBillDueDate(dueDate);
+            fetch.setBillGeneratedDate(generated);
             fetch.setBillConsumerName(blankToNull(fetched.customerName()));
             fetch.setBillStatus(due ? BillFetch.BillStatus.DUE : BillFetch.BillStatus.PAID);
             fetch.setBillPaymentStatus(due ? BillFetch.PaymentStatus.PENDING : BillFetch.PaymentStatus.PAID);
@@ -223,36 +262,52 @@ public class BillFetchResolutionService {
                     ? "Fetched Successfully"
                     : "The biller reports this period is already paid");
             LocalDate today = LocalDate.now(BillFetchCycle.INDIA);
-            LocalDate generated = dateOrNull(fetched.billDate());
             BillFetch previous = bill.getLatestFetch();
             boolean replace = BillFetchCycle.replacesUnpaid(previous, due, generated);
+            LocalDate nextFetch = due ? BillFetchCycle.nextCycle(generated, dueDate, today) : today.plusDays(1);
             BillFetch savedFetch = inTx(() -> {
                 if (replace && previous.getBillFetchId() != null) {
                     billFetchRepository.markUnsettled(previous.getBillFetchId());
                 }
                 BillFetch persisted = billFetchRepository.save(fetch);
                 billRepository.updateLatestFetch(bill.getId(), persisted, bill.getOperatorId());
+                billRepository.updateNextFetchOn(bill.getId(), nextFetch);
                 bill.setLatestFetch(persisted);
-                remember(bill, due
-                        ? BillFetchCycle.nextCycle(generated, dateOrNull(fetched.dueDate()), today)
-                        : today.plusDays(1));
+                bill.setNextFetchOn(nextFetch);
                 activityLogService.log(bill.getId(), null, BillPaymentLog.EventType.FETCH_SUCCESS,
                         due ? "Fetched - due Rs." + fetched.amount() : "The biller reports this period is already paid", null);
                 return persisted;
             });
-            generationDays.record(bill, generated);
+            if (generationDays != null) {
+                generationDays.record(bill, generated);
+            }
             if (due && bill.isAutoPayEnabled() && bill.getSourceType() == Bill.SourceType.CORP) {
                 ClientPaymentService paymentService = clientPaymentServiceProvider.getIfAvailable();
                 if (paymentService != null) {
                     String clientId = bill.getClientId();
                     UUID fetchId = savedFetch.getBillFetchId();
-                    String actorId = bill.getUserId();
+                    String actorId = (bill.getAutoPayEnabledBy() != null && !bill.getAutoPayEnabledBy().isBlank())
+                            ? bill.getAutoPayEnabledBy()
+                            : bill.getUserId();
                     String billId = bill.getId();
                     try {
                         inNewTx(() -> paymentService.payDue(clientId, fetchId, actorId));
                         savedFetch.setBillPaymentStatus(BillFetch.PaymentStatus.PAID);
                     } catch (RuntimeException autoPayEx) {
-                        log.info("Auto-pay skipped for bill {}: {}", billId, autoPayEx.getMessage());
+                        String reason = autoPayEx.getMessage() == null || autoPayEx.getMessage().isBlank()
+                                ? "Payment could not be completed"
+                                : autoPayEx.getMessage();
+                        log.info("Auto-pay skipped for bill {}: {}", billId, reason);
+                        try {
+                            inNewTx(() -> activityLogService.log(
+                                    billId,
+                                    null,
+                                    BillPaymentLog.EventType.AUTO_PAY_SKIPPED,
+                                    abbreviate("Auto-pay skipped — " + reason),
+                                    actorId));
+                        } catch (RuntimeException logEx) {
+                            log.warn("Could not record auto-pay skip log for bill {}", billId, logEx);
+                        }
                     }
                 }
             }
@@ -263,13 +318,13 @@ public class BillFetchResolutionService {
             fetch.setBillPaymentStatus(BillFetch.PaymentStatus.PENDING);
             fetch.setFetchStatus(BillFetch.FetchStatus.FAILED);
             fetch.setFetchRemarks(abbreviate(remarks));
+            LocalDate nextFetch = permanent ? null : LocalDate.now(BillFetchCycle.INDIA).plusDays(1);
             inTx(() -> {
                 BillFetch persisted = billFetchRepository.save(fetch);
                 billRepository.updateLatestFetch(bill.getId(), persisted, bill.getOperatorId());
+                billRepository.updateNextFetchOn(bill.getId(), nextFetch);
                 bill.setLatestFetch(persisted);
-                if (!permanent) {
-                    remember(bill, LocalDate.now(BillFetchCycle.INDIA).plusDays(1));
-                }
+                bill.setNextFetchOn(nextFetch);
                 activityLogService.log(
                         bill.getId(),
                         null,
@@ -282,7 +337,7 @@ public class BillFetchResolutionService {
         return bill;
     }
 
-    /** Moves a failed automatic attempt to the next India day so the run does not retry it immediately. */
+    /** Moves a failed or deferred automatic attempt to {@code day} so the run does not retry immediately. */
     public void defer(Bill bill, LocalDate day) {
         remember(bill, day);
     }

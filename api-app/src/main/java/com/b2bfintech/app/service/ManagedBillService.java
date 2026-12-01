@@ -162,11 +162,34 @@ public class ManagedBillService {
 
     @Transactional
     public Bill configureAutomation(String clientId, String billId, boolean autoFetchEnabled, boolean autoPayEnabled) {
+        return configureAutomation(clientId, billId, autoFetchEnabled, autoPayEnabled, null);
+    }
+
+    @Transactional
+    public Bill configureAutomation(
+            String clientId, String billId, boolean autoFetchEnabled, boolean autoPayEnabled, String actorUserId) {
         clientAccountGuard.requireActiveCorporate(clientId);
         Bill bill = getOwnedBill(clientId, billId);
-        billRepository.updateAutomation(billId, clientId, autoFetchEnabled, autoPayEnabled);
-        bill.setAutoFetchEnabled(autoFetchEnabled);
+        boolean effectiveAutoFetch = autoPayEnabled || autoFetchEnabled;
+        String effectiveEnabledBy = !autoPayEnabled
+                ? null
+                : (actorUserId != null && !actorUserId.isBlank()
+                        ? actorUserId
+                        : (bill.getAutoPayEnabledBy() != null && !bill.getAutoPayEnabledBy().isBlank()
+                                ? bill.getAutoPayEnabledBy()
+                                : bill.getUserId()));
+        billRepository.updateAutomation(billId, clientId, effectiveAutoFetch, autoPayEnabled, effectiveEnabledBy);
+        bill.setAutoFetchEnabled(effectiveAutoFetch);
         bill.setAutoPayEnabled(autoPayEnabled);
+        bill.setAutoPayEnabledBy(effectiveEnabledBy);
+        if (effectiveAutoFetch && bill.getNextFetchOn() == null && bill.getLatestFetch() != null) {
+            java.time.LocalDate today = java.time.LocalDate.now(BillFetchCycle.INDIA);
+            java.time.LocalDate hold = BillFetchCycle.holdUntil(bill.getLatestFetch(), today);
+            if (hold != null) {
+                billRepository.updateNextFetchOn(bill.getId(), hold);
+                bill.setNextFetchOn(hold);
+            }
+        }
         return bill;
     }
 

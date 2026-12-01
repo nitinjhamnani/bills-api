@@ -14,15 +14,36 @@ public final class BillFetchCycle {
     private BillFetchCycle() {
     }
 
-    /** The day a stored due should be looked at again: one month after it was generated. */
+    /**
+     * The day a stored due should be looked at again: one month after it was generated
+     * (or the day after due date when generated date is absent), floored to at least tomorrow
+     * so historical/overdue bills never schedule a date in the past or re-poll on the same day.
+     */
     public static LocalDate nextCycle(LocalDate generated, LocalDate due, LocalDate today) {
+        LocalDate tomorrow = today.plusDays(1);
+        LocalDate candidate;
         if (generated != null) {
-            return generated.plusMonths(1);
+            candidate = generated.plusMonths(1);
+        } else if (due != null) {
+            candidate = due.plusDays(1);
+        } else {
+            return tomorrow;
         }
-        if (due != null) {
-            return due.plusDays(1);
+        return candidate.isAfter(today) ? candidate : tomorrow;
+    }
+
+    /**
+     * When the provider returns the exact same bill generated date as our current stored fetch:
+     * if {@code generated + 1 month} is still in the future, hold until then; if {@code today}
+     * has already reached or passed {@code generated + 1 month} (meaning the biller is a day or two
+     * late generating the next cycle), check again tomorrow instead of skipping a whole month.
+     */
+    public static LocalDate nextLookForSameCycle(LocalDate generated, LocalDate today) {
+        if (generated == null) {
+            return today.plusDays(1);
         }
-        return today.plusDays(1);
+        LocalDate cycleTarget = generated.plusMonths(1);
+        return cycleTarget.isAfter(today) ? cycleTarget : today.plusDays(1);
     }
 
     /**
@@ -33,7 +54,14 @@ public final class BillFetchCycle {
         if (!positive(latest)) {
             return null;
         }
-        return nextCycle(latest.getBillGeneratedDate(), latest.getBillDueDate(), today);
+        LocalDate generated = latest.getBillGeneratedDate();
+        if (generated != null) {
+            return generated.plusMonths(1);
+        }
+        if (latest.getBillDueDate() != null) {
+            return latest.getBillDueDate().plusDays(1);
+        }
+        return today.plusDays(1);
     }
 
     /** The latest positive fetch and the new reply are the same bill, so no second row is stored. */
