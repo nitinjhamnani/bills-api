@@ -23,7 +23,13 @@ public interface CategoryOperatorRepository extends JpaRepository<CategoryOperat
 
     List<CategoryOperatorEntity> findByCategoryIdAndOperatorId(UUID categoryId, String operatorId);
 
-    Optional<CategoryOperatorEntity> findFirstByOperatorIdAndActiveTrueOrderByOperatorParamsAsc(String operatorId);
+    @Query("""
+            select o from CategoryOperatorEntity o
+             where o.operatorId = :operatorId
+               and o.active = true
+             order by case when o.operatorParams is null then 1 else 0 end asc
+            """)
+    List<CategoryOperatorEntity> findActiveOrderedByParamsPresent(@Param("operatorId") String operatorId);
 
     List<CategoryOperatorEntity> findByOperatorIdAndActiveTrue(String operatorId);
 
@@ -38,17 +44,6 @@ public interface CategoryOperatorRepository extends JpaRepository<CategoryOperat
             @Param("categoryId") UUID categoryId,
             @Param("operatorId") String operatorId,
             @Param("active") boolean active);
-
-    @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("""
-            update CategoryOperatorEntity o
-               set o.operatorParams = :operatorParams
-             where o.operatorId = :operatorId
-               and o.active = true
-            """)
-    int updateActiveOperatorParams(
-            @Param("operatorId") String operatorId,
-            @Param("operatorParams") String operatorParams);
 
     default List<CategoryOperator> findAllByCategory(UUID categoryId) {
         return findByCategoryIdOrderByOperatorNameAsc(categoryId).stream()
@@ -74,7 +69,9 @@ public interface CategoryOperatorRepository extends JpaRepository<CategoryOperat
     }
 
     default Optional<CategoryOperator> findActiveByOperatorId(String operatorId) {
-        return findFirstByOperatorIdAndActiveTrueOrderByOperatorParamsAsc(operatorId).map(CategoryOperatorEntity::toModel);
+        return findActiveOrderedByParamsPresent(operatorId).stream()
+                .findFirst()
+                .map(CategoryOperatorEntity::toModel);
     }
 
     @Transactional
@@ -91,8 +88,20 @@ public interface CategoryOperatorRepository extends JpaRepository<CategoryOperat
         }).toList());
     }
 
+    /**
+     * Updates {@code operator_params} via managed {@link CategoryOperatorEntity} instances with
+     * {@code @DynamicUpdate} so Hibernate applies {@code @ColumnTransformer(write = "CAST(? AS jsonb)")}
+     * on PostgreSQL while still issuing a single-column {@code UPDATE}.
+     */
     @Transactional
     default void saveParams(String operatorId, String operatorParams) {
-        updateActiveOperatorParams(operatorId, operatorParams);
+        List<CategoryOperatorEntity> rows = findByOperatorIdAndActiveTrue(operatorId);
+        if (rows.isEmpty()) {
+            return;
+        }
+        for (CategoryOperatorEntity row : rows) {
+            row.setOperatorParams(operatorParams);
+        }
+        saveAllAndFlush(rows);
     }
 }

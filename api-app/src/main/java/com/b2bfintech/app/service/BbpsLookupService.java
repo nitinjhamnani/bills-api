@@ -11,6 +11,8 @@ import com.b2bfintech.platform.service.CatalogCache;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
@@ -20,10 +22,13 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Bill creation reads operators and their fields from memory, then the database, and calls the
- * provider only when both are empty. Once a field list is in memory it stays there.
+ * provider only when both are empty. Once a non-empty field list is fetched, it is persisted in
+ * PostgreSQL ({@code category_operators.operator_params}) and cached in {@link CatalogCache}.
  */
 @Service
 public class BbpsLookupService {
+
+    private static final Logger log = LoggerFactory.getLogger(BbpsLookupService.class);
 
     private static final TypeReference<List<BbpsProvider.ProviderBillerParameter>> PARAMETERS =
             new TypeReference<>() {
@@ -85,25 +90,43 @@ public class BbpsLookupService {
             throw new BadRequestException("Unknown biller for this category");
         }
         if (catalogCache.hasParameters(billerId)) {
-            return catalogCache.parameters(billerId);
+            List<BbpsProvider.ProviderBillerParameter> cached = catalogCache.parameters(billerId);
+            if (!cached.isEmpty()) {
+                return cached;
+            }
         }
         synchronized (lock("params:" + billerId)) {
             if (catalogCache.hasParameters(billerId)) {
-                return catalogCache.parameters(billerId);
+                List<BbpsProvider.ProviderBillerParameter> cached = catalogCache.parameters(billerId);
+                if (!cached.isEmpty()) {
+                    return cached;
+                }
             }
             CategoryOperator stored = operatorRepository.findActiveByOperatorId(billerId).orElse(null);
-            if (stored != null && stored.operatorParams() != null) {
-                List<BbpsProvider.ProviderBillerParameter> parameters = readParameters(stored.operatorParams());
-                catalogCache.putParameters(billerId, parameters);
-                return parameters;
+            if (stored != null && stored.operatorParams() != null && !stored.operatorParams().isBlank()) {
+                List<BbpsProvider.ProviderBillerParameter> parameters = readParametersSafely(billerId, stored.operatorParams());
+                if (!parameters.isEmpty()) {
+                    catalogCache.putParameters(billerId, parameters);
+                    return parameters;
+                }
             }
-            requireCategory(categoryId);
+            BbpsCategory category = requireCategory(categoryId);
+            if (stored == null && !operatorRepository.existsByCategoryId(category.id())) {
+                billers(categoryId);
+                stored = operatorRepository.findActiveByOperatorId(billerId).orElse(null);
+            }
             List<BbpsProvider.ProviderBillerParameter> fetched =
                     List.copyOf(provider().fetchBillerParameters(categoryId, billerId));
-            if (stored != null) {
-                operatorRepository.saveParams(billerId, writeParameters(fetched));
+            if (!fetched.isEmpty()) {
+                if (stored != null) {
+                    try {
+                        operatorRepository.saveParams(billerId, writeParameters(fetched));
+                    } catch (RuntimeException ex) {
+                        log.error("Failed to persist operator parameters for {} in DB; caching in memory", billerId, ex);
+                    }
+                }
+                catalogCache.putParameters(billerId, fetched);
             }
-            catalogCache.putParameters(billerId, fetched);
             return fetched;
         }
     }
@@ -131,8 +154,14 @@ public class BbpsLookupService {
 
     private void rememberParameters(List<CategoryOperator> stored) {
         for (CategoryOperator operator : stored) {
-            if (operator.operatorParams() != null && !catalogCache.hasParameters(operator.operatorId())) {
-                catalogCache.putParameters(operator.operatorId(), readParameters(operator.operatorParams()));
+            if (operator.operatorParams() != null
+                    && !operator.operatorParams().isBlank()
+                    && !catalogCache.hasParameters(operator.operatorId())) {
+                List<BbpsProvider.ProviderBillerParameter> parsed =
+                        readParametersSafely(operator.operatorId(), operator.operatorParams());
+                if (!parsed.isEmpty()) {
+                    catalogCache.putParameters(operator.operatorId(), parsed);
+                }
             }
         }
     }
@@ -155,11 +184,12 @@ public class BbpsLookupService {
         }
     }
 
-    private List<BbpsProvider.ProviderBillerParameter> readParameters(String json) {
+    private List<BbpsProvider.ProviderBillerParameter> readParametersSafely(String operatorId, String json) {
         try {
             return objectMapper.readValue(json, PARAMETERS);
         } catch (JsonProcessingException ex) {
-            throw new IllegalStateException("Could not read operator parameters", ex);
+            log.warn("Corrupt stored operator_params JSON for {}; will re-fetch from provider", operatorId, ex);
+            return List.of();
         }
     }
 

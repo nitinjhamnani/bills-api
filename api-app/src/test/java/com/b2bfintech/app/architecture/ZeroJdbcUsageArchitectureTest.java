@@ -60,6 +60,11 @@ class ZeroJdbcUsageArchitectureTest {
                         violations.add(root.relativize(file) + ":" + (i + 1) + " contains '" + token + "'");
                     }
                 }
+                String compact = line.replace(" ", "");
+                if (compact.matches("(?i).*set[a-z0-9_]+\\.(operatorParams|inputParamJson|fetchSnapshotJson)=.*")) {
+                    violations.add(root.relativize(file) + ":" + (i + 1)
+                            + " contains JPQL bulk update on jsonb column (bypasses @ColumnTransformer in Hibernate 6; use @DynamicUpdate entity save instead)");
+                }
             }
         } catch (IOException ex) {
             throw new IllegalStateException("Failed reading " + file, ex);

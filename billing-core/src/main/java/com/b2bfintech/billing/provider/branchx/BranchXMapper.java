@@ -61,6 +61,9 @@ public final class BranchXMapper {
     }
 
     public static List<BbpsProvider.ProviderBillerParameter> parameters(JsonNode body) {
+        if (body != null && body.isObject() && body.has("status") && !success(body)) {
+            throw new BillFetchFailedException(failureMessage(body), false);
+        }
         JsonNode data = unwrap(body);
         JsonNode list = data.get("billDetailsParams");
         if (list == null) {

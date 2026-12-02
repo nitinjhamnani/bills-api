@@ -1,5 +1,6 @@
 package com.b2bfintech.common.exception;
 
+import com.b2bfintech.common.spi.BillFetchFailedException;
 import com.b2bfintech.common.spi.bbps.BillProviderException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -99,6 +100,12 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(BillProviderException.class)
     public ResponseEntity<Map<String, Object>> handleProvider(BillProviderException ex) {
         log.warn("Bill provider call failed: {}", ex.getMessage());
+        return build(HttpStatus.BAD_GATEWAY, "PROVIDER_ERROR", ex.getMessage());
+    }
+
+    @ExceptionHandler(BillFetchFailedException.class)
+    public ResponseEntity<Map<String, Object>> handleBillFetchFailed(BillFetchFailedException ex) {
+        log.warn("Bill provider lookup/fetch failed: {}", ex.getMessage());
         return build(HttpStatus.BAD_GATEWAY, "PROVIDER_ERROR", ex.getMessage());
     }
 

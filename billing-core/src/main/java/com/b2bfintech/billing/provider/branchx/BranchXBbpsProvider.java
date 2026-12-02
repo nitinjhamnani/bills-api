@@ -171,6 +171,9 @@ public class BranchXBbpsProvider implements BbpsProvider, BillingProvider {
 
     private JsonNode get(String path, Map<String, String> query) {
         ExchangeResult result = exchange(HttpMethod.GET, path, query, null);
+        if (result.status() != 200) {
+            throw new BillFetchFailedException("Bill provider returned HTTP " + result.status(), false);
+        }
         if (result.body().isBlank()) {
             throw new BillFetchFailedException("Bill provider returned an empty response", false);
         }
