@@ -12,7 +12,7 @@ import lombok.Setter;
 import java.math.BigDecimal;
 import java.util.UUID;
 
-/** A preset amount range. Active ranges fill min and max in the commission form. Both ends are inclusive. */
+/** An inclusive amount band owned by one category and operator. Several vendors can share it. */
 @Entity
 @Table(name = "range")
 @Getter
@@ -24,6 +24,15 @@ public class CommissionAmountRange {
     @GeneratedValue
     @Column(name = "range_id")
     private UUID id;
+
+    @Column(name = "category_id", nullable = false)
+    private UUID categoryId;
+
+    @Column(name = "operator_id", nullable = false, length = 80)
+    private String operatorId;
+
+    @Column(name = "operator_name", nullable = false, length = 300)
+    private String operatorName;
 
     @Column(name = "min", nullable = false, precision = 14, scale = 2)
     private BigDecimal minAmount;

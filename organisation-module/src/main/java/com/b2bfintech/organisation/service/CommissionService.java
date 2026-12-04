@@ -4,7 +4,9 @@ import com.b2bfintech.common.exception.BadRequestException;
 import com.b2bfintech.common.exception.ResourceNotFoundException;
 import com.b2bfintech.organisation.entity.Client;
 import com.b2bfintech.organisation.entity.Commission;
+import com.b2bfintech.organisation.entity.CommissionAmountRange;
 import com.b2bfintech.organisation.entity.CommissionLog;
+import com.b2bfintech.organisation.repository.CommissionAmountRangeRepository;
 import com.b2bfintech.organisation.repository.CommissionLogRepository;
 import com.b2bfintech.organisation.repository.CommissionRepository;
 import org.springframework.stereotype.Service;
@@ -17,19 +19,22 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * A new commission is approved immediately. A vendor cannot hold two active commissions on the
- * same operator whose amount ranges overlap. Every change is written to {@code commission_log}.
+ * A new commission is approved immediately. A vendor can hold one active commission on a range.
+ * Several vendors can share that range at different percents. Every change is written to
+ * {@code commission_log}.
  */
 @Service
 public class CommissionService {
 
     private final CommissionRepository repository;
+    private final CommissionAmountRangeRepository rangeRepository;
     private final CommissionLogRepository logRepository;
     private final ClientService clientService;
 
-    public CommissionService(CommissionRepository repository, CommissionLogRepository logRepository,
-                             ClientService clientService) {
+    public CommissionService(CommissionRepository repository, CommissionAmountRangeRepository rangeRepository,
+                             CommissionLogRepository logRepository, ClientService clientService) {
         this.repository = repository;
+        this.rangeRepository = rangeRepository;
         this.logRepository = logRepository;
         this.clientService = clientService;
     }
@@ -37,19 +42,19 @@ public class CommissionService {
     @Transactional(readOnly = true)
     public List<Commission> list(String vendorId) {
         List<Commission> rows = vendorId == null
-                ? repository.findAllByOrderByCreatedAtDesc()
-                : repository.findByVendorIdOrderByCreatedAtDesc(vendorId);
+                ? repository.findAllWithRange()
+                : repository.findByVendorWithRange(vendorId);
         return rows.stream()
                 .sorted(Comparator.comparing(Commission::isActive).reversed()
-                        .thenComparing(Commission::getOperatorName, String.CASE_INSENSITIVE_ORDER)
-                        .thenComparing(Commission::getMinRange)
+                        .thenComparing(row -> row.getAmountRange().getOperatorName(), String.CASE_INSENSITIVE_ORDER)
+                        .thenComparing(row -> row.getAmountRange().getMinAmount())
                         .thenComparing(Commission::getVendorName, String.CASE_INSENSITIVE_ORDER))
                 .toList();
     }
 
     @Transactional(readOnly = true)
     public Commission get(UUID id) {
-        return repository.findById(id).orElseThrow(() -> new ResourceNotFoundException("Commission not found"));
+        return repository.findOneWithRange(id).orElseThrow(() -> new ResourceNotFoundException("Commission not found"));
     }
 
     @Transactional(readOnly = true)
@@ -59,47 +64,49 @@ public class CommissionService {
     }
 
     @Transactional
-    public Commission create(NewCommission request, Actor actor) {
-        Client vendor = requireSelectableVendor(request.vendorId());
+    public Commission create(UUID categoryId, String operatorId, UUID rangeId, String vendorId, BigDecimal percent, Actor actor) {
+        Client vendor = requireSelectableVendor(vendorId);
+        CommissionAmountRange range = requireRange(categoryId, operatorId, rangeId);
+        if (!range.isActive()) {
+            throw new BadRequestException("This amount range is inactive");
+        }
+        assertVendorFree(range, vendor.getId(), null, vendor.getClientName());
         Commission commission = new Commission();
-        commission.setCategoryId(request.categoryId());
-        commission.setOperatorId(request.operatorId().trim());
-        commission.setOperatorName(request.operatorName().trim());
+        commission.setAmountRange(range);
         commission.setVendorId(vendor.getId());
         commission.setVendorName(vendor.getClientName());
-        commission.setMinRange(money(request.minRange(), "Enter a minimum amount"));
-        commission.setMaxRange(request.maxRange() == null ? null : money(request.maxRange(), "Enter a maximum amount"));
-        commission.setCommission(percent(request.commission()));
+        commission.setCommission(percent(percent));
         commission.setStatus(Commission.Status.APPROVED);
         commission.setActive(true);
         commission.setCreatedById(actor.userId());
         commission.setUpdatedById(actor.userId());
-        assertRange(commission);
-        assertNoOverlap(commission);
         Commission saved = repository.save(commission);
         record(saved.getId(), CommissionLog.Action.CREATED,
-                "Created as approved. Amount " + describe(saved) + ". Commission " + saved.getCommission().toPlainString() + "%.",
+                "Created as approved. Amount " + describe(range) + ". Commission " + saved.getCommission().toPlainString() + "%.",
                 actor);
         return saved;
     }
 
-    /** Amount and percent can change. An approved commission stays approved. */
+    /** The vendor can move to another range of the same operator. The percent can change. */
     @Transactional
-    public Commission update(UUID id, BigDecimal minRange, BigDecimal maxRange, BigDecimal percent, Actor actor) {
+    public Commission update(UUID id, UUID rangeId, BigDecimal percent, Actor actor) {
         Commission commission = get(id);
-        BigDecimal nextMin = money(minRange, "Enter a minimum amount");
-        BigDecimal nextMax = maxRange == null ? null : money(maxRange, "Enter a maximum amount");
+        CommissionAmountRange current = commission.getAmountRange();
+        CommissionAmountRange next = requireRange(current.getCategoryId(), current.getOperatorId(), rangeId);
+        if (!next.getId().equals(current.getId()) && !next.isActive()) {
+            throw new BadRequestException("This amount range is inactive");
+        }
         BigDecimal nextPercent = percent(percent);
-        String changes = describeChanges(commission, nextMin, nextMax, nextPercent);
+        String changes = describeChanges(current, next, commission.getCommission(), nextPercent);
         if (changes.isEmpty()) {
             return commission;
         }
-        commission.setMinRange(nextMin);
-        commission.setMaxRange(nextMax);
+        if (!next.getId().equals(current.getId())) {
+            assertVendorFree(next, commission.getVendorId(), commission.getId(), commission.getVendorName());
+        }
+        commission.setAmountRange(next);
         commission.setCommission(nextPercent);
         commission.setUpdatedById(actor.userId());
-        assertRange(commission);
-        assertNoOverlap(commission);
         Commission saved = repository.save(commission);
         record(saved.getId(), CommissionLog.Action.UPDATED, changes, actor);
         return saved;
@@ -128,11 +135,14 @@ public class CommissionService {
         if (commission.isActive() == active) {
             return commission;
         }
+        if (active) {
+            if (!commission.getAmountRange().isActive()) {
+                throw new BadRequestException("Activate the amount range before turning this commission on");
+            }
+            assertVendorFree(commission.getAmountRange(), commission.getVendorId(), commission.getId(), commission.getVendorName());
+        }
         commission.setActive(active);
         commission.setUpdatedById(actor.userId());
-        if (active) {
-            assertNoOverlap(commission);
-        }
         java.time.Instant now = java.time.Instant.now();
         repository.updateActiveStatus(id, active, actor.userId(), now);
         commission.setUpdatedAt(now);
@@ -144,50 +154,24 @@ public class CommissionService {
     @Transactional
     public void delete(UUID id, Actor actor) {
         Commission commission = get(id);
+        CommissionAmountRange range = commission.getAmountRange();
         record(commission.getId(), CommissionLog.Action.DELETED,
-                "Deleted. " + commission.getVendorName() + ", " + commission.getOperatorName()
-                        + ", " + describe(commission) + ", " + commission.getCommission().toPlainString() + "%.",
+                "Deleted. " + commission.getVendorName() + ", " + range.getOperatorName()
+                        + ", " + describe(range) + ", " + commission.getCommission().toPlainString() + "%.",
                 actor);
         repository.delete(commission);
     }
 
-    /** Approved, active commissions on this operator, for assigning a paid bill. */
+    /** Approved, active commissions on an active range for this operator, for assigning a paid bill. */
     @Transactional(readOnly = true)
     public List<Commission> liveRates(UUID categoryId, String operatorId) {
         if (categoryId == null || operatorId == null) {
             return List.of();
         }
-        return repository.findByCategoryIdAndOperatorId(categoryId, operatorId).stream()
+        return repository.findByOperator(categoryId, operatorId).stream()
                 .filter(Commission::isLive)
+                .filter(row -> row.getAmountRange().isActive())
                 .toList();
-    }
-
-    private void assertNoOverlap(Commission commission) {
-        if (!commission.isActive()) {
-            return;
-        }
-        for (Commission other : repository.findByCategoryIdAndOperatorId(commission.getCategoryId(), commission.getOperatorId())) {
-            if (other.getId() != null && other.getId().equals(commission.getId())) {
-                continue;
-            }
-            if (!other.isActive() || !other.getVendorId().equals(commission.getVendorId())) {
-                continue;
-            }
-            if (CommissionRangeService.overlaps(
-                    commission.getMinRange(), commission.getMaxRange(), other.getMinRange(), other.getMaxRange())) {
-                throw new BadRequestException(commission.getVendorName() + " already has a commission on "
-                        + commission.getOperatorName() + " for " + describe(other) + ". Amount ranges cannot overlap.");
-            }
-        }
-    }
-
-    private static void assertRange(Commission commission) {
-        if (commission.getMinRange().signum() < 0) {
-            throw new BadRequestException("Minimum amount cannot be negative");
-        }
-        if (commission.getMaxRange() != null && commission.getMaxRange().compareTo(commission.getMinRange()) < 0) {
-            throw new BadRequestException("Maximum amount must be at least the minimum");
-        }
     }
 
     private Client requireSelectableVendor(String vendorId) {
@@ -201,6 +185,24 @@ public class CommissionService {
         return vendor;
     }
 
+    private CommissionAmountRange requireRange(UUID categoryId, String operatorId, UUID rangeId) {
+        CommissionAmountRange range = rangeRepository.findById(rangeId)
+                .orElseThrow(() -> new BadRequestException("Amount range not found"));
+        if (!range.getCategoryId().equals(categoryId) || !range.getOperatorId().equals(operatorId)) {
+            throw new BadRequestException("This range is not for the selected operator");
+        }
+        return range;
+    }
+
+    private void assertVendorFree(CommissionAmountRange range, String vendorId, UUID exceptId, String vendorName) {
+        boolean taken = repository.findByVendorIdAndAmountRange_IdAndActiveTrue(vendorId, range.getId()).stream()
+                .anyMatch(other -> exceptId == null || !exceptId.equals(other.getId()));
+        if (taken) {
+            throw new BadRequestException(vendorName + " already has a commission for "
+                    + describe(range) + " on " + range.getOperatorName() + ".");
+        }
+    }
+
     private void record(UUID commissionId, CommissionLog.Action action, String summary, Actor actor) {
         CommissionLog entry = new CommissionLog();
         entry.setCommissionId(commissionId);
@@ -211,16 +213,14 @@ public class CommissionService {
         logRepository.save(entry);
     }
 
-    private static String describeChanges(Commission current, BigDecimal min, BigDecimal max, BigDecimal percent) {
+    private static String describeChanges(
+            CommissionAmountRange current, CommissionAmountRange next, BigDecimal currentPercent, BigDecimal percent) {
         StringBuilder changes = new StringBuilder();
-        if (current.getMinRange().compareTo(min) != 0) {
-            appendChange(changes, "Minimum amount", moneyText(current.getMinRange()), moneyText(min));
+        if (!current.getId().equals(next.getId())) {
+            appendChange(changes, "Amount range", describe(current), describe(next));
         }
-        if (!sameMoney(current.getMaxRange(), max)) {
-            appendChange(changes, "Maximum amount", moneyText(current.getMaxRange()), moneyText(max));
-        }
-        if (current.getCommission().compareTo(percent) != 0) {
-            appendChange(changes, "Commission", current.getCommission().toPlainString() + "%", percent.toPlainString() + "%");
+        if (currentPercent.compareTo(percent) != 0) {
+            appendChange(changes, "Commission", currentPercent.toPlainString() + "%", percent.toPlainString() + "%");
         }
         return changes.toString();
     }
@@ -232,31 +232,8 @@ public class CommissionService {
         changes.append(label).append(' ').append(from).append(" → ").append(to).append('.');
     }
 
-    private static boolean sameMoney(BigDecimal left, BigDecimal right) {
-        if (left == null || right == null) {
-            return left == null && right == null;
-        }
-        return left.compareTo(right) == 0;
-    }
-
-    private static String moneyText(BigDecimal amount) {
-        return amount == null ? "none" : "₹" + amount.toPlainString();
-    }
-
-    private static String describe(Commission commission) {
-        return commission.getMaxRange() == null
-                ? "₹" + commission.getMinRange().toPlainString() + " and above"
-                : "₹" + commission.getMinRange().toPlainString() + "–₹" + commission.getMaxRange().toPlainString();
-    }
-
-    private static BigDecimal money(BigDecimal value, String missing) {
-        if (value == null) {
-            throw new BadRequestException(missing);
-        }
-        if (value.stripTrailingZeros().scale() > 2) {
-            throw new BadRequestException("Amounts can have at most 2 decimal places");
-        }
-        return value.setScale(2, RoundingMode.UNNECESSARY);
+    private static String describe(CommissionAmountRange range) {
+        return "₹" + CommissionRangeService.describe(range).replace("–", "–₹");
     }
 
     public static BigDecimal percent(BigDecimal value) {
@@ -270,11 +247,6 @@ public class CommissionService {
             throw new BadRequestException("Commission percent must be greater than 0 and at most 100");
         }
         return value.setScale(3, RoundingMode.HALF_UP);
-    }
-
-    public record NewCommission(
-            UUID categoryId, String operatorId, String operatorName, String vendorId,
-            BigDecimal minRange, BigDecimal maxRange, BigDecimal commission) {
     }
 
     public record Actor(String userId, String name) {

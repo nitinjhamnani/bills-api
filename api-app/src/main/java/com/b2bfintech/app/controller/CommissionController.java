@@ -74,20 +74,41 @@ public class CommissionController {
     }
 
     @GetMapping("/ranges")
-    public List<RangeDto> ranges() {
-        return rangeService.list().stream().map(RangeDto::from).toList();
+    public List<RangeDto> ranges(
+            @RequestParam(required = false) String categoryId,
+            @RequestParam(required = false) String operatorId) {
+        boolean hasCategory = categoryId != null && !categoryId.isBlank();
+        boolean hasOperator = operatorId != null && !operatorId.isBlank();
+        if (hasOperator && !hasCategory) {
+            throw new BadRequestException("Select a category");
+        }
+        UUID categoryPk = hasCategory ? categoryRepository.findActiveByCategoryId(categoryId.trim())
+                .map(BbpsCategory::id)
+                .orElseThrow(() -> new BadRequestException("Unknown category: " + categoryId.trim())) : null;
+        List<CommissionAmountRange> rows = rangeService.list(categoryPk, hasOperator ? operatorId.trim() : null);
+        return toRangeDtos(rows);
     }
 
     @PostMapping("/ranges")
     @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
     public RangeDto addRange(@Valid @RequestBody RangeRequest request) {
-        return RangeDto.from(rangeService.add(request.minAmount(), request.maxAmount()));
+        BbpsCategory category = requireEnabled(request.categoryId());
+        BbpsProvider.ProviderBiller operator = requireOperator(category, request.operatorId());
+        CommissionAmountRange saved = rangeService.add(
+                category.id(), operator.billerId(), operator.name(), request.minAmount(), request.maxAmount());
+        return toRangeDtos(List.of(saved)).get(0);
+    }
+
+    @PutMapping("/ranges/{id}")
+    @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
+    public RangeDto updateRange(@PathVariable UUID id, @Valid @RequestBody RangeBoundsRequest request) {
+        return toRangeDtos(List.of(rangeService.updateBounds(id, request.minAmount(), request.maxAmount()))).get(0);
     }
 
     @PatchMapping("/ranges/{id}/active")
     @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
     public RangeDto setRangeActive(@PathVariable UUID id, @Valid @RequestBody ActiveRequest request) {
-        return RangeDto.from(rangeService.setActive(id, request.active()));
+        return toRangeDtos(List.of(rangeService.setActive(id, request.active()))).get(0);
     }
 
     @GetMapping("/providers")
@@ -121,37 +142,32 @@ public class CommissionController {
                 ? "Electricity"
                 : request.categoryId().trim();
         BbpsCategory category = requireEnabled(effectiveCategory);
-        List<String> operatorIds = request.operatorIds() == null
+        if (request.operatorId() == null || request.operatorId().isBlank()) {
+            throw new BadRequestException("Select an operator");
+        }
+        List<UUID> rangeIds = request.rangeIds() == null
                 ? List.of()
-                : request.operatorIds().stream()
-                        .filter(id -> id != null && !id.isBlank())
-                        .map(String::trim)
+                : request.rangeIds().stream()
+                        .filter(Objects::nonNull)
                         .collect(Collectors.toCollection(LinkedHashSet::new))
                         .stream()
                         .toList();
-        if (operatorIds.isEmpty()) {
-            throw new BadRequestException("Select at least one operator");
+        if (rangeIds.isEmpty()) {
+            throw new BadRequestException("Select at least one amount range");
         }
-        Map<String, BbpsProvider.ProviderBiller> operators = lookupService.billers(category.categoryId()).stream()
-                .collect(Collectors.toMap(BbpsProvider.ProviderBiller::billerId, Function.identity(), (left, right) -> left));
+        BbpsProvider.ProviderBiller operator = requireOperator(category, request.operatorId());
         List<Commission> created = new ArrayList<>();
-        List<SkippedOperator> skipped = new ArrayList<>();
+        List<SkippedRange> skipped = new ArrayList<>();
         CommissionService.Actor actor = actor(principal);
-        for (String operatorId : operatorIds) {
-            BbpsProvider.ProviderBiller operator = operators.get(operatorId);
-            if (operator == null) {
-                skipped.add(new SkippedOperator(operatorId, operatorId, "Operator not found for this category"));
-                continue;
-            }
+        for (UUID rangeId : rangeIds) {
             try {
-                created.add(commissionService.create(new CommissionService.NewCommission(
-                        category.id(), operator.billerId(), operator.name(), request.vendorId(),
-                        request.minRange(), request.maxRange(), request.commission()), actor));
+                created.add(commissionService.create(
+                        category.id(), operator.billerId(), rangeId, request.vendorId(), request.commission(), actor));
             } catch (BadRequestException ex) {
                 String message = ex.getMessage();
-                skipped.add(new SkippedOperator(
-                        operator.billerId(),
-                        operator.name(),
+                skipped.add(new SkippedRange(
+                        rangeId,
+                        rangeLabel(rangeId),
                         message == null || message.isBlank() ? "This rule could not be created" : message));
             }
         }
@@ -167,8 +183,7 @@ public class CommissionController {
         if (current.isLive()) {
             billGuard.assertClear(current);
         }
-        Commission saved = commissionService.update(
-                id, request.minRange(), request.maxRange(), request.commission(), actor(principal));
+        Commission saved = commissionService.update(id, request.rangeId(), request.commission(), actor(principal));
         return toDtos(List.of(saved)).get(0);
     }
 
@@ -206,6 +221,22 @@ public class CommissionController {
         return new CommissionService.Actor(principal.userId(), name);
     }
 
+    private BbpsProvider.ProviderBiller requireOperator(BbpsCategory category, String operatorId) {
+        String wanted = operatorId == null ? "" : operatorId.trim();
+        return lookupService.billers(category.categoryId()).stream()
+                .filter(biller -> biller.billerId().equals(wanted))
+                .findFirst()
+                .orElseThrow(() -> new BadRequestException("Operator not found for this category"));
+    }
+
+    private String rangeLabel(UUID rangeId) {
+        try {
+            return CommissionRangeService.describe(rangeService.get(rangeId));
+        } catch (ResourceNotFoundException ex) {
+            return "Amount range";
+        }
+    }
+
     private BbpsCategory requireEnabled(String categoryId) {
         BbpsCategory category = categoryRepository.findActiveByCategoryId(categoryId)
                 .orElseThrow(() -> new BadRequestException("Unknown category: " + categoryId));
@@ -227,12 +258,13 @@ public class CommissionController {
         Map<String, String> users = appUserRepository.findAllById(userIds).stream()
                 .collect(Collectors.toMap(AppUser::getUserId, AppUser::getName, (a, b) -> a));
         return rows.stream().map(row -> {
-            BbpsCategory category = categories.get(row.getCategoryId());
+            CommissionAmountRange range = row.getAmountRange();
+            BbpsCategory category = categories.get(range.getCategoryId());
             return new CommissionDto(
-                    row.getId(), row.getMinRange(), row.getMaxRange(),
-                    row.getCategoryId(), category == null ? null : category.categoryId(),
+                    row.getId(), range.getId(), range.getMinAmount(), range.getMaxAmount(),
+                    range.getCategoryId(), category == null ? null : category.categoryId(),
                     category == null ? "Unknown category" : category.name(),
-                    row.getOperatorId(), row.getOperatorName(), row.getVendorId(), row.getVendorName(),
+                    range.getOperatorId(), range.getOperatorName(), row.getVendorId(), row.getVendorName(),
                     row.getCommission(), row.getStatus().name(), row.isActive(),
                     row.getCreatedAt(), row.getUpdatedAt(),
                     row.getCreatedById(), users.get(Objects.requireNonNullElse(row.getCreatedById(), "")),
@@ -240,13 +272,36 @@ public class CommissionController {
         }).toList();
     }
 
-    public record RangeRequest(BigDecimal minAmount, BigDecimal maxAmount) {
+    private List<RangeDto> toRangeDtos(List<CommissionAmountRange> rows) {
+        Map<UUID, BbpsCategory> categories = categoryRepository.findAllActive().stream()
+                .collect(Collectors.toMap(BbpsCategory::id, Function.identity(), (a, b) -> a));
+        Set<UUID> overlapping = rangeService.overlappingActiveIds(rows);
+        return rows.stream().map(range -> {
+            BbpsCategory category = categories.get(range.getCategoryId());
+            return new RangeDto(
+                    range.getId(), range.getMinAmount(), range.getMaxAmount(), range.isActive(),
+                    range.getCategoryId(), category == null ? null : category.categoryId(),
+                    category == null ? "Unknown category" : category.name(),
+                    range.getOperatorId(), range.getOperatorName(), overlapping.contains(range.getId()));
+        }).toList();
     }
 
-    public record RangeDto(UUID id, BigDecimal minAmount, BigDecimal maxAmount, boolean isActive) {
-        static RangeDto from(CommissionAmountRange range) {
-            return new RangeDto(range.getId(), range.getMinAmount(), range.getMaxAmount(), range.isActive());
-        }
+    public record RangeRequest(
+            @NotBlank String categoryId,
+            @NotBlank String operatorId,
+            @NotNull @DecimalMin("0") BigDecimal minAmount,
+            BigDecimal maxAmount) {
+    }
+
+    public record RangeBoundsRequest(
+            @NotNull @DecimalMin("0") BigDecimal minAmount,
+            BigDecimal maxAmount) {
+    }
+
+    public record RangeDto(
+            UUID id, BigDecimal minAmount, BigDecimal maxAmount, boolean isActive,
+            UUID categoryId, String categoryCode, String categoryName,
+            String operatorId, String operatorName, boolean overlaps) {
     }
 
     public record ProviderDto(String billerId, String name) {
@@ -254,22 +309,20 @@ public class CommissionController {
 
     public record CreateRequest(
             String categoryId,
-            List<String> operatorIds,
+            String operatorId,
+            List<UUID> rangeIds,
             @NotBlank String vendorId,
-            @NotNull @DecimalMin("0") BigDecimal minRange,
-            BigDecimal maxRange,
             @NotNull @DecimalMin("0.001") @DecimalMax("100") BigDecimal commission) {
     }
 
-    public record SkippedOperator(String operatorId, String operatorName, String message) {
+    public record SkippedRange(UUID rangeId, String label, String message) {
     }
 
-    public record CreateManyResult(List<CommissionDto> created, List<SkippedOperator> skipped) {
+    public record CreateManyResult(List<CommissionDto> created, List<SkippedRange> skipped) {
     }
 
     public record UpdateRequest(
-            @NotNull @DecimalMin("0") BigDecimal minRange,
-            BigDecimal maxRange,
+            @NotNull UUID rangeId,
             @NotNull @DecimalMin("0.001") @DecimalMax("100") BigDecimal commission) {
     }
 
@@ -278,7 +331,7 @@ public class CommissionController {
 
     /** {@code categoryCode} is the code the category and operator pickers use. */
     public record CommissionDto(
-            UUID id, BigDecimal minRange, BigDecimal maxRange,
+            UUID id, UUID rangeId, BigDecimal minRange, BigDecimal maxRange,
             UUID categoryId, String categoryCode, String categoryName,
             String operatorId, String operatorName, String vendorId, String vendorName,
             BigDecimal commission, String status, boolean isActive,

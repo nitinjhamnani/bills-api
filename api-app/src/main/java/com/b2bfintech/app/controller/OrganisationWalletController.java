@@ -94,6 +94,22 @@ public class OrganisationWalletController {
                 walletService.getBalance(clientId, WalletAccount.WalletType.WALLET));
     }
 
+    /** Direct admin deduction - org admin only, and never below zero. */
+    @PostMapping("/{clientId}/debit")
+    @PreAuthorize("hasRole('ORGANISATION_ADMIN')")
+    @Transactional
+    public ClientWalletDto deductFunds(@PathVariable String clientId, @Valid @RequestBody AddFundsRequest request,
+                                        @AuthenticationPrincipal AuthenticatedUser principal) {
+        Client client = clientRepository.findById(clientId)
+                .orElseThrow(() -> new BadRequestException("Unknown client"));
+        clientAccountGuard.requireWalletClient(clientId);
+        walletService.debit(clientId, request.amount(), LedgerEntry.ADJUSTMENT, principal.userId(), request.note());
+        auditService.record("WALLET_MANUAL_DEBIT", "Client", clientId.toString(),
+                "deducted " + request.amount() + " - " + request.note());
+        return new ClientWalletDto(client.getId().toString(), client.getClientName(), client.getClientCode(),
+                walletService.getBalance(clientId, WalletAccount.WalletType.WALLET));
+    }
+
     public record AddFundsRequest(@NotNull @Positive BigDecimal amount, @NotBlank String note) {
     }
 

@@ -10,9 +10,13 @@ import java.util.List;
 import java.util.UUID;
 
 public interface CommissionAmountRangeRepository extends JpaRepository<CommissionAmountRange, UUID> {
-    List<CommissionAmountRange> findAllByOrderByMinAmountAsc();
+    List<CommissionAmountRange> findAllByOrderByOperatorNameAscMinAmountAsc();
 
-    List<CommissionAmountRange> findByActiveTrue();
+    List<CommissionAmountRange> findByCategoryIdOrderByOperatorNameAscMinAmountAsc(UUID categoryId);
+
+    List<CommissionAmountRange> findByCategoryIdAndOperatorIdOrderByMinAmountAsc(UUID categoryId, String operatorId);
+
+    List<CommissionAmountRange> findByCategoryIdAndOperatorIdAndActiveTrue(UUID categoryId, String operatorId);
 
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query("update CommissionAmountRange r set r.active = :active where r.id = :id")

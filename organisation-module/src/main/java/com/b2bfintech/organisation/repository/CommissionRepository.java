@@ -8,14 +8,28 @@ import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 public interface CommissionRepository extends JpaRepository<Commission, UUID> {
-    List<Commission> findAllByOrderByCreatedAtDesc();
+    @Query("select c from Commission c join fetch c.amountRange")
+    List<Commission> findAllWithRange();
 
-    List<Commission> findByVendorIdOrderByCreatedAtDesc(String vendorId);
+    @Query("select c from Commission c join fetch c.amountRange where c.vendorId = :vendorId")
+    List<Commission> findByVendorWithRange(@Param("vendorId") String vendorId);
 
-    List<Commission> findByCategoryIdAndOperatorId(UUID categoryId, String operatorId);
+    @Query("select c from Commission c join fetch c.amountRange where c.id = :id")
+    Optional<Commission> findOneWithRange(@Param("id") UUID id);
+
+    @Query("""
+            select c from Commission c
+            join fetch c.amountRange r
+            where r.categoryId = :categoryId
+              and r.operatorId = :operatorId
+            """)
+    List<Commission> findByOperator(@Param("categoryId") UUID categoryId, @Param("operatorId") String operatorId);
+
+    List<Commission> findByVendorIdAndAmountRange_IdAndActiveTrue(String vendorId, UUID rangeId);
 
     @Modifying(flushAutomatically = true)
     @Query("""

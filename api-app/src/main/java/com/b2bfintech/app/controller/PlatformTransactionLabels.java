@@ -13,7 +13,7 @@ final class PlatformTransactionLabels {
             return "Wallet recharge";
         }
         if ("ADJUSTMENT".equals(category)) {
-            return "Manual wallet credit";
+            return type == PlatformTransaction.Type.DEBIT ? "Manual wallet credit" : "Manual wallet deduction";
         }
         if ("FEE".equals(category)) {
             return type == PlatformTransaction.Type.CREDIT ? "Convenience fee" : "Fee refund";

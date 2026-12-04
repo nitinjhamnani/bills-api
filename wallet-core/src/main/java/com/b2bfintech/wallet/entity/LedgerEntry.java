@@ -84,7 +84,7 @@ public class LedgerEntry {
             return entryType == EntryType.CREDIT ? "Wallet recharge" : "Recharge reversal";
         }
         if (ADJUSTMENT.equals(category)) {
-            return entryType == EntryType.CREDIT ? "Manual wallet credit" : "Manual wallet adjustment";
+            return entryType == EntryType.CREDIT ? "Manual wallet credit" : "Manual wallet deduction";
         }
         if (FEE.equals(category)) {
             return entryType == EntryType.DEBIT ? "Convenience fee" : "Fee refund";

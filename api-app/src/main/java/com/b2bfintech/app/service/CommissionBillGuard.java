@@ -6,6 +6,7 @@ import com.b2bfintech.billing.repository.BillPaymentRepository;
 import com.b2bfintech.billing.repository.BillRepository;
 import com.b2bfintech.common.exception.BadRequestException;
 import com.b2bfintech.organisation.entity.Commission;
+import com.b2bfintech.organisation.entity.CommissionAmountRange;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -60,8 +61,13 @@ public class CommissionBillGuard {
     }
 
     private static boolean onOperator(Bill bill, Commission commission) {
-        return bill != null
-                && commission.getCategoryId().equals(bill.getCategoryId())
-                && commission.getOperatorName().equalsIgnoreCase(bill.getOperatorName());
+        CommissionAmountRange range = commission.getAmountRange();
+        if (bill == null || range == null || !range.getCategoryId().equals(bill.getCategoryId())) {
+            return false;
+        }
+        if (bill.getOperatorId() != null && !bill.getOperatorId().isBlank()) {
+            return range.getOperatorId().equals(bill.getOperatorId());
+        }
+        return range.getOperatorName().equalsIgnoreCase(bill.getOperatorName());
     }
 }

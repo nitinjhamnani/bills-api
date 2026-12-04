@@ -4,8 +4,11 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
+import jakarta.persistence.FetchType;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
@@ -18,7 +21,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.UUID;
 
-/** A vendor's commission for one operator and amount range. Only approved, active rows assign bills. */
+/** A vendor's percent for one amount range. Category, operator, and the band live on that range. */
 @Entity
 @Table(name = "commissions")
 @DynamicUpdate
@@ -31,20 +34,9 @@ public class Commission {
     @GeneratedValue
     private UUID id;
 
-    @Column(name = "min_range", nullable = false, precision = 14, scale = 2)
-    private BigDecimal minRange;
-
-    @Column(name = "max_range", precision = 14, scale = 2)
-    private BigDecimal maxRange;
-
-    @Column(name = "category_id", nullable = false)
-    private UUID categoryId;
-
-    @Column(name = "operator_id", nullable = false, length = 80)
-    private String operatorId;
-
-    @Column(name = "operator_name", nullable = false, length = 300)
-    private String operatorName;
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "range_id", nullable = false)
+    private CommissionAmountRange amountRange;
 
     @Column(name = "vendor_id", nullable = false, length = 8)
     private String vendorId;
@@ -87,7 +79,7 @@ public class Commission {
     }
 
     public boolean covers(BigDecimal amount) {
-        return amount != null && amount.compareTo(minRange) >= 0 && (maxRange == null || amount.compareTo(maxRange) <= 0);
+        return amountRange != null && amountRange.contains(amount);
     }
 
     public boolean isLive() {
